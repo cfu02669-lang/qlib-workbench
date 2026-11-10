@@ -1,6 +1,7 @@
 """Standalone strategy library, validated run settings, and result read models."""
 from pathlib import Path
 import ast,json,uuid,datetime,hashlib,math,re
+from storage import atomic_json,atomic_text,read_object,note_issue,clear_issue
 ROOT=Path(__file__).resolve().parent.parent
 LIB=ROOT/'user_strategies'
 
@@ -27,12 +28,18 @@ def strategies():
     if minute.exists() and (ROOT/'data/cn_1min_history/source.json').exists():result.append({'id':'daily_ma_minute','name':'日均线信号 · 分钟撮合 MA5/MA20','code':minute.read_text(encoding='utf-8-sig'),'builtin':True,'default_freq':'1min'})
     if LIB.exists():
         for meta in sorted(LIB.glob('*.json')):
-            item=json.loads(meta.read_text(encoding='utf-8'))
-            if item.get('archived'):continue
-            source=LIB/(item['id']+'.py')
-            if source.exists():
-                item['code']=source.read_text(encoding='utf-8-sig');item['builtin']=False
+            try:
+                item=read_object(meta)
+                if item.get('archived'):continue
+                if not re.fullmatch('[a-z0-9_]{1,48}',item['id']) or meta.stem!=item['id']:raise ValueError('策略元数据ID不匹配')
+                source=LIB/(item['id']+'.py')
+                code=item.get('code') if item.get('schema_version')==2 else source.read_text(encoding='utf-8-sig')
+                validate_code(code)
+                if item.get('sha256') and hashlib.sha256(code.encode()).hexdigest()!=item['sha256']:raise ValueError('策略源码哈希与元数据不匹配')
+                item['code']=code;item['builtin']=False
                 result=[x for x in result if x['id']!=item['id']];result.append(item)
+            except (OSError,ValueError,TypeError,KeyError,SyntaxError) as error:
+                note_issue(meta,error)
     return result
 
 
@@ -47,18 +54,27 @@ def save_strategy(v):
     # Keep revisions rather than overwriting the only copy.
     if source.exists():
         revisions=LIB/'revisions';revisions.mkdir(exist_ok=True)
-        (revisions/(sid+'_'+datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')+'.py')).write_bytes(source.read_bytes())
-    source.write_text(code,encoding='utf-8')
-    item={'id':sid,'name':name,'updated':datetime.datetime.now().isoformat(),'sha256':hashlib.sha256(code.encode()).hexdigest()}
-    (LIB/(sid+'.json')).write_text(json.dumps(item,ensure_ascii=False,indent=2),encoding='utf-8')
+        previous=source.read_text(encoding='utf-8-sig')
+        metadata=LIB/(sid+'.json')
+        if metadata.exists():
+            old=read_object(metadata)
+            previous=old.get('code',previous)
+            if old.get('schema_version')!=2:
+                old.update(schema_version=2,code=previous)
+                atomic_json(metadata,old)
+        atomic_text(revisions/(sid+'_'+datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')+'.py'),previous)
+    atomic_text(source,code)
+    item={'id':sid,'name':name,'updated':datetime.datetime.now().isoformat(),'sha256':hashlib.sha256(code.encode()).hexdigest(),
+          'schema_version':2,'code':code}
+    atomic_json(LIB/(sid+'.json'),item)
     return {**item,'code':code,'builtin':False}
 
 
 def archive_strategy(sid):
     if sid in ['ma5_20','daily_ma_minute','rsi_wilder']:raise ValueError('内置模板不能归档；可另存为新策略')
     if not re.fullmatch('[a-z0-9_]{1,48}',sid):raise ValueError('策略ID无效')
-    p=LIB/(sid+'.json');item=json.loads(p.read_text(encoding='utf-8'));item['archived']=True
-    p.write_text(json.dumps(item,ensure_ascii=False,indent=2),encoding='utf-8');return {'ok':True}
+    p=LIB/(sid+'.json');item=read_object(p);item['archived']=True
+    atomic_json(p,item);return {'ok':True}
 
 
 def normalize(v):

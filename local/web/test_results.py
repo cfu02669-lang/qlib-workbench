@@ -39,5 +39,16 @@ class StandaloneResultsTest(unittest.TestCase):
         self.assertEqual(server.runs(),[])
     def test_traversal_rejected(self):
         with self.assertRaises(ValueError):server.runpath('local:../../workflow.yaml')
+    def test_bad_ml_metadata_does_not_hide_standalone_results(self):
+        directory=self.root/'mlruns/experiment/broken';directory.mkdir(parents=True)
+        (directory/'meta.yaml').write_text('[')
+        self.assertEqual(server.runs()[0]['id'],'local:'+self.name)
+    def test_wrong_json_shape_does_not_break_listing(self):
+        (self.folder/'summary.json').write_text('[]')
+        self.assertEqual(server.runs(),[])
+    def test_wrong_ml_timestamp_does_not_break_result_sorting(self):
+        directory=self.root/'mlruns/experiment/broken';directory.mkdir(parents=True)
+        (directory/'meta.yaml').write_text('start_time: invalid\nstatus: 3\n')
+        self.assertEqual(server.runs()[0]['id'],'local:'+self.name)
 
 if __name__=='__main__':unittest.main()

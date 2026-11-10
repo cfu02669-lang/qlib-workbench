@@ -73,7 +73,10 @@ def execute(settings, strategy_file=None, output=None):
 
     portfolio,_=backtest(start_time=v['start'],end_time=end,strategy=strategy,executor=executor,
         account=v['cash'],benchmark=pd.Series(0.,index=pd.DatetimeIndex(D.calendar(start_time=v['start'],end_time=end,freq=freq))) if minute or not v.get('benchmark') else v['benchmark'],exchange_kwargs=exchange)
-    report,positions=portfolio['1day' if not minute else freq];signals=getattr(strategy,'signal_log',[])
+    report,positions=portfolio['1day' if not minute else freq]
+    from storage import json_value,atomic_json
+    signals=json_value(getattr(strategy,'signal_log',[]))
+    if not isinstance(signals,list) or any(not isinstance(item,dict) for item in signals):raise ValueError('signal_log须为记录字典列表')
     minute_report=report.copy() if minute else None
     minute_positions=positions if minute else None
     if minute:
@@ -95,8 +98,8 @@ def execute(settings, strategy_file=None, output=None):
     pd.to_pickle(positions,out/'positions.pkl');risk_analysis(report['return']-report['cost'],freq='day').to_csv(out/'risk.csv')
     fields=['$open','$high','$low','$close']
     quotes=D.features([v['stock']],fields,start_time=v['start'],end_time=v['end'],freq='day').reset_index();quotes.columns=[str(c).replace('$','') for c in quotes.columns];quotes.to_csv(out/'quotes.csv',index=False)
-    (out/'settlements.json').write_text(json.dumps(statements,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
-    (out/'trades.json').write_text(json.dumps(trades,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
+    atomic_json(out/'settlements.json',statements)
+    atomic_json(out/'trades.json',trades)
     # Human-readable export: do not pretend aggregate fees are broker tax components.
     pd.DataFrame([{k:t.get(k) for k in ['order_id','date','time','symbol','side','quantity','price','value','fee','cash_change','realized_pnl','status','reason']} for t in trades],columns=['order_id','date','time','symbol','side','quantity','price','value','fee','cash_change','realized_pnl','status','reason']).to_csv(out/'trades.csv',index=False,encoding='utf-8-sig')
     pd.DataFrame([{k:day[k] for k in ['date','opening_equity','closing_equity','opening_cash','closing_cash','market_value','daily_pnl','fees','buy_value','sell_value','realized_pnl','unrealized_pnl','explanation']} for day in statements]).to_csv(out/'settlements.csv',index=False,encoding='utf-8-sig')
@@ -112,7 +115,8 @@ def execute(settings, strategy_file=None, output=None):
        'net_return':perf['net_return'],'max_drawdown':perf['max_drawdown'],'performance':perf,'ledger_complete':True,
        'code_sha256':hashlib.sha256(code.encode()).hexdigest(),'output':str(out),'settings':v,'data_catalog_id':data_source.get('catalog_id'),'data_quality_version':data_source.get('quality_version'),'pit_signal_timing':timing}
     # Completion marker is published last, atomically.
-    temp=out/'summary.json.tmp';temp.write_text(json.dumps(summary,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8');temp.replace(out/'summary.json')
+    summary=json_value(summary)
+    atomic_json(out/'summary.json',summary)
     print('回测完成，交割对账通过',len(statements),'日',len(trades),'笔订单',str(out),flush=True)
     return summary
 

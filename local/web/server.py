@@ -11,11 +11,12 @@ os.chdir(ROOT)
 import yaml
 from data_access import init_kwargs,source_status,validate_reference_range
 from subdatabases import databases
+from storage import atomic_json,atomic_text,read_object,note_issue,clear_issue,diagnostics,json_value
+from job_manager import submission_lock,recover_jobs,job_state,update_job,cancel_job
 LOCK=threading.Lock(); PROCESSES={}
 
-def read(p): return json.loads(p.read_text(encoding='utf-8'))
-def write(p,v):
-    tmp=p.with_suffix('.tmp'); tmp.write_text(json.dumps(v,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
+def read(p): return read_object(p)
+def write(p,v): atomic_json(p,v)
 def inside(p,base=WORKSPACE):
     p=Path(p);p=(ROOT/p).resolve() if not p.is_absolute() else p.resolve()
     if not p.is_relative_to(base.resolve()): raise ValueError('路径必须位于工作区内')
@@ -62,32 +63,45 @@ def build(v):
     return validate(c)
 
 def launch(kind,payload):
-    with LOCK:
-        if any(p.poll() is None for p in PROCESSES.values()):raise ValueError('已有任务运行，请完成或停止后再启动')
+    with LOCK,submission_lock(JOBS):
         if kind=='independent':
             from independent import normalize
             payload=normalize(payload)
+        # Validate before creating persistent task metadata.
+        prepared=build(payload) if kind in ['check','backtest','stress','rolling'] else None
         jid=uuid.uuid4().hex[:12];d=JOBS/jid;d.mkdir()
-        if kind=='independent':(d/'strategy.py').write_text(payload['code'],encoding='utf-8')
-        if kind in ['check','backtest','stress','rolling']:
-            c=build(payload);(d/'workflow.yaml').write_text(yaml.safe_dump(c,allow_unicode=True,sort_keys=False),encoding='utf-8')
+        if kind=='independent':atomic_text(d/'strategy.py',payload['code'])
+        if prepared is not None:atomic_text(d/'workflow.yaml',yaml.safe_dump(prepared,allow_unicode=True,sort_keys=False))
         write(d/'request.json',payload)
-        meta={'id':jid,'kind':kind,'database_id':payload.get('database_id'),'status':'running','created':datetime.datetime.now().isoformat(timespec='seconds')};write(d/'job.json',meta)
-        log=(d/'log.txt').open('wb');env=os.environ.copy();env.update(PYTHONUTF8='1',PYTHONUNBUFFERED='1',MLFLOW_ALLOW_FILE_STORE='true',MLFLOW_DISABLE_AGENT_HINT='1')
-        p=subprocess.Popen([sys.executable,str(WEB/'worker.py'),kind,str(d)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0));PROCESSES[jid]=p
+        meta={'id':jid,'kind':kind,'database_id':payload.get('database_id'),'status':'running',
+              'spawn_pending':True,'created':datetime.datetime.now().isoformat(timespec='seconds')}
+        write(d/'job.json',meta)
+        log=(d/'log.txt').open('wb');env=os.environ.copy()
+        env.update(PYTHONUTF8='1',PYTHONUNBUFFERED='1',MLFLOW_ALLOW_FILE_STORE='true',MLFLOW_DISABLE_AGENT_HINT='1')
+        try:
+            p=subprocess.Popen([sys.executable,str(WEB/'worker.py'),kind,str(d)],cwd=ROOT,env=env,
+                stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        except Exception as error:
+            log.close();update_job(d,status='failed',spawn_pending=False,error=str(error),exit_code=1)
+            raise
+        PROCESSES[jid]=p
+        import psutil
+        try:update_job(d,pid=p.pid,process_created=psutil.Process(p.pid).create_time(),spawn_pending=False)
+        except psutil.NoSuchProcess:pass  # The worker may already have published its result.
         def finish():
             code=p.wait();log.close()
             with LOCK:
-                m=read(d/'job.json');m.update(status='cancelled' if m.get('status')=='cancelled' else ('success' if code==0 else 'failed'),exit_code=code);write(d/'job.json',m)
-        threading.Thread(target=finish,daemon=True).start();return meta
+                try:
+                    update_job(d,status='success' if code==0 else 'failed',exit_code=code,spawn_pending=False)
+                finally:PROCESSES.pop(jid,None)
+        threading.Thread(target=finish,daemon=True).start()
+        return read(d/'job.json')
+
 
 def jobs():
-    out=[]
-    for f in JOBS.glob('*/job.json'):
-        m=read(f)
-        if m['status']=='running' and m['id'] not in PROCESSES:m['status']='interrupted'
-        out.append(m)
-    return sorted(out,key=lambda m:m['created'],reverse=True)
+    return sorted([job_state(f.parent) for f in JOBS.glob('*/job.json')],
+                  key=lambda m:m.get('created',''),reverse=True)
+
 def runpath(rid):
     if rid.startswith('local:'):
         name=rid.removeprefix('local:')
@@ -105,13 +119,21 @@ def runpath(rid):
 def runs():
     out=[]
     for f in (ROOT/'mlruns').glob('*/*/meta.yaml'):
-        m=yaml.safe_load(f.read_text(encoding='utf-8'));d=f.parent
-        metrics={}
-        for x in (d/'metrics').rglob('*'):
-            if x.is_file():
-                try:value=float(x.read_text().splitlines()[-1].split()[1]);metrics[str(x.relative_to(d/'metrics'))]=value if math.isfinite(value) else None
-                except (ValueError,IndexError):pass
-        out.append({'id':d.name,'label':'Qlib 实验','source':'mlflow','period':'见实验配置','status':m.get('status'),'started':m.get('start_time'),'metrics':metrics,'artifacts':[str(x.relative_to(d/'artifacts')).replace('\\','/') for x in (d/'artifacts').rglob('*') if x.is_file()]})
+        try:
+            m=yaml.safe_load(f.read_text(encoding='utf-8'));d=f.parent
+            if not isinstance(m,dict):raise ValueError('实验元数据须为对象')
+            started=m.get('start_time') or 0
+            if not isinstance(started,(int,float)) or not math.isfinite(started):raise ValueError('实验开始时间无效')
+            clear_issue(f)
+            metrics={}
+            for x in (d/'metrics').rglob('*'):
+                if x.is_file():
+                    try:value=float(x.read_text().splitlines()[-1].split()[1]);metrics[str(x.relative_to(d/'metrics'))]=value if math.isfinite(value) else None
+                    except (ValueError,IndexError):pass
+            out.append({'id':d.name,'label':'Qlib 实验','source':'mlflow','period':'见实验配置','status':m.get('status'),'started':m.get('start_time'),'metrics':metrics,'artifacts':[str(x.relative_to(d/'artifacts')).replace('\\','/') for x in (d/'artifacts').rglob('*') if x.is_file()]})
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,yaml.YAMLError) as error:
+            note_issue(f,error)
+            continue
     # Discover standalone completed runs without copying or rerunning them.
     for f in list((ROOT/'results').glob('dual_ma_*/summary.json'))+[p for db in ('legacy_three','bigquant','historical') for p in (ROOT/'results'/db).glob('dual_ma_*/summary.json')]:
         d=f.parent
@@ -132,8 +154,8 @@ def runs():
                         'source':'local','strategy_branch':m.get('strategy_branch',settings.get('strategy_branch','free')),'strategy_kind':m.get('strategy_kind','ma'),'database_id':m.get('database_id',settings.get('database_id','historical')),'database_name':m.get('database_name','分库前历史数据'),'execution_frequency':m.get('execution_frequency','day'),'period':str(settings.get('start',''))+' — '+str(settings.get('end','')),
                         'status':3,'started':stamp,'metrics':metrics,
                         'artifacts':sorted(x.name for x in d.iterdir() if x.is_file())})
-        except (OSError,ValueError,TypeError):
-            # A concurrent writer may not have finished publishing its summary.
+        except (OSError,ValueError,TypeError,KeyError,AttributeError) as error:
+            note_issue(f,error)
             continue
     for result in out:
         if result.get('source')=='local' and result.get('execution_frequency','day')!='day':result['label']+=' · '+result['execution_frequency']+'撮合'
@@ -141,17 +163,21 @@ def runs():
 
 class Handler(BaseHTTPRequestHandler):
     def respond(self,v,status=200,content='application/json; charset=utf-8'):
-        data=v if isinstance(v,bytes) else json.dumps(v,ensure_ascii=False,allow_nan=False).encode();self.send_response(status);self.send_header('Content-Type',content);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data)
+        data=v if isinstance(v,bytes) else json.dumps(json_value(v),ensure_ascii=False,allow_nan=False).encode();self.send_response(status);self.send_header('Content-Type',content);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data)
     def valid_host(self):
         return self.headers.get("Host", "").split(":")[0] in ["127.0.0.1", "localhost"]
     def do_GET(self):
         try:
             assert self.valid_host(),"无效Host"
             u=urlparse(self.path);q=parse_qs(u.query);path=u.path
-            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri'])})
+            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'warnings':diagnostics()})
             if path=='/api/strategy-library':
                 from independent import strategies
                 return self.respond(strategies())
+            if path=='/api/strategy-snapshot':
+                from snapshots import load_snapshot
+                if not q['id'][0].startswith('local:'):raise ValueError('仅支持独立回测快照')
+                return self.respond(load_snapshot(runpath(q['id'][0]),q['id'][0]))
             if path=='/api/independent-detail':
                 from independent import result_detail
                 if not q['id'][0].startswith('local:'):raise ValueError('仅支持独立回测')
@@ -173,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 p=inside(q.get('path',['.'])[0]);return self.respond({'path':str(p),'entries':[{'name':x.name,'path':str(x),'dir':x.is_dir(),'bytes':x.stat().st_size if x.is_file() else None} for x in sorted(p.iterdir(),key=lambda x:(not x.is_dir(),x.name))][:1000]})
             if path=='/api/log':
                 jid=q['id'][0];assert jid.isalnum();d=JOBS/jid
-                return self.respond({'job':read(d/'job.json'),'log':(d/'log.txt').read_text(encoding='utf-8',errors='replace')[-60000:],'result':read(d/'result.json') if (d/'result.json').exists() else None})
+                return self.respond({'job':job_state(d),'log':(d/'log.txt').read_text(encoding='utf-8',errors='replace')[-60000:],'result':read(d/'result.json') if (d/'result.json').exists() else None})
             if path=='/api/query-csv':
                 jid=q['id'][0];assert jid.isalnum();return self.respond((JOBS/jid/'query.csv').read_bytes(),content='text/csv; charset=utf-8')
             if path=='/api/result':
@@ -218,11 +244,11 @@ class Handler(BaseHTTPRequestHandler):
                 from independent import archive_strategy
                 with LOCK:return self.respond(archive_strategy(v['id']))
             if path=='/api/config':
-                c=build(v);(ROOT/'workflow.yaml').write_text(yaml.safe_dump(c,allow_unicode=True,sort_keys=False),encoding='utf-8');return self.respond({'ok':True})
+                c=build(v);atomic_text(ROOT/'workflow.yaml',yaml.safe_dump(c,allow_unicode=True,sort_keys=False));return self.respond({'ok':True})
             if path=='/api/cancel':
-                with LOCK:
-                    p=PROCESSES.get(v['id']);assert p is not None and p.poll() is None,'任务已结束'
-                    subprocess.run(['taskkill','/PID',str(p.pid),'/T','/F'],capture_output=True) if os.name=='nt' else p.terminate();d=JOBS/v['id'];m=read(d/'job.json');m['status']='cancelled';write(d/'job.json',m)
+                jid=str(v['id'])
+                if not jid.isalnum():raise ValueError('任务ID无效')
+                with LOCK:cancel_job(JOBS/jid)
                 return self.respond({'ok':True})
             if path=='/api/paper':
                 with LOCK:
@@ -243,5 +269,6 @@ if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=8765);args=parser.parse_args()
     print(f'Qlib Workbench: http://127.0.0.1:{args.port}',flush=True)
+    recover_jobs(JOBS)
     ThreadingHTTPServer(('127.0.0.1',args.port),Handler).serve_forever()
 

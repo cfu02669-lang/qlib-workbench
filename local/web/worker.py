@@ -5,7 +5,11 @@ from data_access import init_kwargs
 os.environ.update(MLFLOW_ALLOW_FILE_STORE='true',MLFLOW_DISABLE_AGENT_HINT='1',GIT_CONFIG_COUNT='1',GIT_CONFIG_KEY_0='safe.directory',GIT_CONFIG_VALUE_0=str(ROOT.parent))
 import yaml
 
-def save(d,v):(d/'result.json').write_text(json.dumps(v,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
+from storage import atomic_json
+from job_manager import managed_worker
+
+def save(d,v):atomic_json(d/'result.json',v)
+
 def run(kind,d):
     import qlib
     from qlib.data import D
@@ -100,5 +104,7 @@ def run(kind,d):
         path=d/(label+'.yaml');path.write_text(yaml.safe_dump(c,allow_unicode=True,sort_keys=False),encoding='utf-8');print('开始实验',label,flush=True)
         workflow(str(path),experiment_name=d.name+'_'+label,uri_folder='mlruns');results.append({'label':label,'config':str(path)})
     save(d,{'completed':results,'note':'结果已保存至mlruns，可在实验结果页面对比；此流程不连接券商。'})
-if __name__=='__main__':run(sys.argv[1],Path(sys.argv[2]))
+if __name__=='__main__':
+    with managed_worker(Path(sys.argv[2])):
+        run(sys.argv[1],Path(sys.argv[2]))
 

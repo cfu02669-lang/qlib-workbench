@@ -44,5 +44,15 @@ class LibraryTest(unittest.TestCase):
         from code_strategy import FORM_FIELDS
         for field in FORM_FIELDS:self.assertNotIn(field,result)
         independent.validate_code('from qlib.strategy.base import BaseStrategy\nclass Strategy(BaseStrategy):\n    pass\n')
+    def test_bad_metadata_is_isolated_from_healthy_strategies(self):
+        saved=independent.save_strategy({'name':'good','code':CODE})
+        (self.root/'user_strategies/bad.json').write_text('{')
+        self.assertIn(saved['id'],[s['id'] for s in independent.strategies()])
+    def test_published_metadata_keeps_code_consistent_during_source_replacement(self):
+        saved=independent.save_strategy({'name':'good','code':CODE})
+        source=self.root/'user_strategies'/(saved['id']+'.py')
+        source.write_text('incomplete source during replacement')
+        loaded=next(s for s in independent.strategies() if s['id']==saved['id'])
+        self.assertEqual(loaded['code'],CODE)
 
 if __name__=='__main__':unittest.main()
