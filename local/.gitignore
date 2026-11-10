@@ -17,3 +17,5 @@ __pycache__/
 /web/*.json
 *.log
 *.pyc
+
+/ml_profiles/

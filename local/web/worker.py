@@ -74,7 +74,7 @@ def run(kind,d):
         frame.to_csv(d/'query.csv',encoding='utf-8-sig');save(d,{'rows':len(frame),'missing':int(frame.isna().sum().sum()),'sample':json.loads(frame.head(100).reset_index().to_json(orient='records',date_format='iso')),'csv':str(d/'query.csv')});return
     cfg=yaml.safe_load((d/'workflow.yaml').read_text(encoding='utf-8'))
     if kind=='check':
-        qlib.init(**cfg['qlib_init']);cal=D.calendar(freq='day');stocks=D.list_instruments(D.instruments(cfg['market']),as_list=True)
+        qlib.init(**cfg['qlib_init']);cal=D.calendar(freq='day');pool=cfg['task']['dataset']['kwargs']['handler']['kwargs']['instruments'];stocks=pool if isinstance(pool,list) else D.list_instruments(D.instruments(pool),as_list=True)
         assert stocks,'股票池为空'
         seg=cfg['task']['dataset']['kwargs']['segments']['test'];frame=D.features(stocks[:5],['$close','$volume'],start_time=seg[0],end_time=seg[1]);assert frame['$close'].notna().any(),'样本没有有效行情'
         save(d,{'version':qlib.__version__,'calendar_start':cal[0],'calendar_end':cal[-1],'stocks':len(stocks),'sample_rows':len(frame),'sample_missing':int(frame.isna().sum().sum()),'scope':'抽样5只股票，不代表全库质量审计','sample':json.loads(frame.head(15).reset_index().to_json(orient='records',date_format='iso'))});return
@@ -98,11 +98,18 @@ def run(kind,d):
                 try:return dt.replace(year=dt.year+offset).isoformat()
                 except ValueError:return dt.replace(year=dt.year+offset,day=28).isoformat()
             for k,dates in seg.items():seg[k]=list(map(shift,dates))
+            if c.get('ml_model_id'):
+                from ml_registry import compose
+                c['ml_segments']={k:list(map(shift,dates)) for k,dates in cfg['ml_segments'].items()};compose(c);seg=c['task']['dataset']['kwargs']['segments']
             h=c['task']['dataset']['kwargs']['handler']['kwargs'];h.update(start_time=seg['train'][0],end_time=seg['test'][1],fit_start_time=seg['train'][0],fit_end_time=seg['train'][1]);c['port_analysis_config']['backtest'].update(start_time=seg['test'][0],end_time=seg['test'][1]);validate(c);plans.append((f'year_shift_{offset}',c))
     results=[]
     for label,c in plans:
         path=d/(label+'.yaml');path.write_text(yaml.safe_dump(c,allow_unicode=True,sort_keys=False),encoding='utf-8');print('开始实验',label,flush=True)
-        workflow(str(path),experiment_name=d.name+'_'+label,uri_folder='mlruns');results.append({'label':label,'config':str(path)})
+        if c.get('ml_model_id'):
+            from ml_runner import run_workflow
+            result=run_workflow(c,d,label,ROOT/'mlruns');results.append({**result,'config':str(path)})
+        else:
+            workflow(str(path),experiment_name=d.name+'_'+label,uri_folder='mlruns');results.append({'label':label,'config':str(path)})
     save(d,{'completed':results,'note':'结果已保存至mlruns，可在实验结果页面对比；此流程不连接券商。'})
 if __name__=='__main__':
     with managed_worker(Path(sys.argv[2])):

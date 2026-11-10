@@ -137,3 +137,5 @@ svg { display: block; width: 100%; height: 280px; }
   .fields { grid-template-columns: minmax(0,1fr); }
   .card > h2 { font-size: 13px; }
 }
+
+.ml-subnav{padding-left:14px;max-height:55vh;overflow-y:auto}.ml-subnav button{font-size:11px;padding:7px 9px;border-left:2px solid #40546c}.ml-model-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}.ml-model-tabs button{font-size:12px;padding:8px}.ml-model-tabs .active{background:#168ae3;color:#fff}.ml-config .wide{grid-column:1 / -1}

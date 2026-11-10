@@ -23,7 +23,10 @@ def inside(p,base=WORKSPACE):
     return p
 def config():return yaml.safe_load((ROOT/'workflow.yaml').read_text(encoding='utf-8'))
 def validate(c):
-    if c['task']['model']['class']!='LGBModel' or c['task']['dataset']['kwargs']['handler']['class']!='Alpha158':raise ValueError('当前可视化流程支持 Alpha158 + LGBModel')
+    if c.get('ml_model_id'):
+        from ml_registry import validate_model_config
+        validate_model_config(c)
+    elif c['task']['model']['class']!='LGBModel' or c['task']['dataset']['kwargs']['handler']['class']!='Alpha158':raise ValueError('未知机器学习配置')
     seg=c['task']['dataset']['kwargs']['segments']; pairs=[]
     for k in ['train','valid','test']:
         a,b=map(datetime.date.fromisoformat,seg[k]);assert a<b,'日期起止顺序错误';pairs.append((a,b))
@@ -32,7 +35,7 @@ def validate(c):
     s=c['port_analysis_config']['strategy']['kwargs'];b=c['port_analysis_config']['backtest'];m=c['task']['model']['kwargs']
     assert 1<=int(s['topk'])<=1000 and 0<=int(s['n_drop'])<=int(s['topk']),'持仓或换仓数量无效'
     assert 0<float(b['account'])<=1e12,'资金范围无效'
-    assert 1<=int(m['num_boost_round'])<=2000 and 1<=int(m['num_threads'])<=16,'训练轮数或线程数超出限制'
+    if not c.get('ml_model_id'):assert 1<=int(m['num_boost_round'])<=2000 and 1<=int(m['num_threads'])<=16,'训练轮数或线程数超出限制'
     for k in ['open_cost','close_cost']:assert 0<=float(b['exchange_kwargs'][k])<0.2,'费率须在0到0.2之间'
     assert 0<=float(b['exchange_kwargs']['min_cost'])<=10000,'最低费用无效'
     assert 0<float(b['exchange_kwargs']['limit_threshold'])<1,'涨跌停阈值无效'
@@ -43,6 +46,9 @@ def validate(c):
     return c
 
 def build(v):
+    if v.get('model_id'):
+        from ml_registry import build_config
+        return validate(build_config(config(),v))
     c=config();h=c['task']['dataset']['kwargs']['handler']['kwargs']; seg=c['task']['dataset']['kwargs']['segments'];b=c['port_analysis_config']['backtest'];s=c['port_analysis_config']['strategy']['kwargs'];m=c['task']['model']['kwargs']
     for k in ['provider_uri']: c['qlib_init'][k]=v.get(k,c['qlib_init'][k])
     for k in ['market','benchmark']:c[k]=v.get(k,c[k])
@@ -73,7 +79,7 @@ def launch(kind,payload):
         if kind=='independent':atomic_text(d/'strategy.py',payload['code'])
         if prepared is not None:atomic_text(d/'workflow.yaml',yaml.safe_dump(prepared,allow_unicode=True,sort_keys=False))
         write(d/'request.json',payload)
-        meta={'id':jid,'kind':kind,'database_id':payload.get('database_id'),'status':'running',
+        meta={'id':jid,'kind':kind,'database_id':payload.get('database_id'),'model_id':prepared.get('ml_model_id') if prepared else None,'status':'running',
               'spawn_pending':True,'created':datetime.datetime.now().isoformat(timespec='seconds')}
         write(d/'job.json',meta)
         log=(d/'log.txt').open('wb');env=os.environ.copy()
@@ -125,12 +131,14 @@ def runs():
             started=m.get('start_time') or 0
             if not isinstance(started,(int,float)) or not math.isfinite(started):raise ValueError('实验开始时间无效')
             clear_issue(f)
+            identity_files=list((d/'artifacts/workbench').glob('model_info_*.json'))
+            identity=read(identity_files[0]) if identity_files else {}
             metrics={}
             for x in (d/'metrics').rglob('*'):
                 if x.is_file():
                     try:value=float(x.read_text().splitlines()[-1].split()[1]);metrics[str(x.relative_to(d/'metrics'))]=value if math.isfinite(value) else None
                     except (ValueError,IndexError):pass
-            out.append({'id':d.name,'label':'Qlib 实验','source':'mlflow','period':'见实验配置','status':m.get('status'),'started':m.get('start_time'),'metrics':metrics,'artifacts':[str(x.relative_to(d/'artifacts')).replace('\\','/') for x in (d/'artifacts').rglob('*') if x.is_file()]})
+            out.append({'id':d.name,'label':identity.get('model_name','Qlib 实验'),'model_id':identity.get('model_id','lightgbm'),'feature_set':identity.get('feature_set','Alpha158'),'source':'mlflow','period':(identity['segments']['test'][0]+' — '+identity['segments']['test'][1]) if identity.get('segments') else '见机器学习配置','status':m.get('status'),'started':m.get('start_time'),'metrics':metrics,'artifacts':[str(x.relative_to(d/'artifacts')).replace('\\','/') for x in (d/'artifacts').rglob('*') if x.is_file()]})
         except (OSError,ValueError,TypeError,KeyError,AttributeError,yaml.YAMLError) as error:
             note_issue(f,error)
             continue
@@ -170,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             assert self.valid_host(),"无效Host"
             u=urlparse(self.path);q=parse_qs(u.query);path=u.path
-            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'warnings':diagnostics()})
+            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8')+'\n\n'+(ROOT/'机器学习模型使用说明.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'ml_models':__import__('ml_registry').catalog(),'ml_configs':__import__('ml_registry').profiles(config()),'warnings':diagnostics()})
             if path=='/api/strategy-library':
                 from independent import strategies
                 return self.respond(strategies())
@@ -222,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
                         rows.append(row)
                         if i>=19:break
                 return self.respond({'columns':reader.fieldnames,'rows':rows})
-            if path in ['/chart_interaction.js','/chart_workbench.js']:
+            if path in ['/chart_interaction.js','/chart_workbench.js','/ml.js']:
                 return self.respond((WEB/path.lstrip('/')).read_bytes(),content='text/javascript; charset=utf-8')
             if path in ['/','/app.js','/style.css','/independent.js','/ptrade.css']:
                 name={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/independent.js':'independent.js','/ptrade.css':'ptrade.css'}[path];mime={'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8','/independent.js':'text/javascript; charset=utf-8','/ptrade.css':'text/css; charset=utf-8'}[path];return self.respond((WEB/name).read_bytes(),content=mime)
@@ -244,7 +252,13 @@ class Handler(BaseHTTPRequestHandler):
                 from independent import archive_strategy
                 with LOCK:return self.respond(archive_strategy(v['id']))
             if path=='/api/config':
-                c=build(v);atomic_text(ROOT/'workflow.yaml',yaml.safe_dump(c,allow_unicode=True,sort_keys=False));return self.respond({'ok':True})
+                c=build(v)
+                if v.get('model_id'):
+                    from ml_registry import PROFILES
+                    target=PROFILES/(c['ml_model_id']+'.yaml')
+                else:target=ROOT/'workflow.yaml'
+                atomic_text(target,yaml.safe_dump(c,allow_unicode=True,sort_keys=False))
+                return self.respond({'ok':True,'model_id':c.get('ml_model_id')})
             if path=='/api/cancel':
                 jid=str(v['id'])
                 if not jid.isalnum():raise ValueError('任务ID无效')
