@@ -1,0 +1,85 @@
+qlib_init:
+  provider_uri: data/cn_day_history
+  region: cn
+  kernels: 1
+  expression_cache: null
+  dataset_cache: null
+  feature_provider:
+    class: DailyFeatureProvider
+    module_path: daily_source
+market: csi300
+benchmark: SH000300
+data_handler_config: &id001
+  start_time: '2014-01-01'
+  end_time: '2018-12-31'
+  fit_start_time: '2014-01-01'
+  fit_end_time: '2015-12-31'
+  instruments: csi300
+port_analysis_config: &id002
+  strategy:
+    class: TopkDropoutStrategy
+    module_path: qlib.contrib.strategy
+    kwargs:
+      signal: <PRED>
+      topk: 50
+      n_drop: 5
+  backtest:
+    start_time: '2017-01-01'
+    end_time: '2018-12-31'
+    account: 1000000
+    benchmark: SH000300
+    exchange_kwargs:
+      limit_threshold: 0.095
+      deal_price: close
+      open_cost: 0.0005
+      close_cost: 0.0015
+      min_cost: 5
+task:
+  model:
+    class: LGBModel
+    module_path: qlib.contrib.model.gbdt
+    kwargs:
+      loss: mse
+      colsample_bytree: 0.8879
+      learning_rate: 0.2
+      subsample: 0.8789
+      lambda_l1: 205.6999
+      lambda_l2: 580.9768
+      max_depth: 8
+      num_leaves: 210
+      num_threads: 4
+      num_boost_round: 100
+      early_stopping_rounds: 15
+  dataset:
+    class: DatasetH
+    module_path: qlib.data.dataset
+    kwargs:
+      handler:
+        class: Alpha158
+        module_path: qlib.contrib.data.handler
+        kwargs: *id001
+      segments:
+        train:
+        - '2014-01-01'
+        - '2015-12-31'
+        valid:
+        - '2016-01-01'
+        - '2016-12-31'
+        test:
+        - '2017-01-01'
+        - '2018-12-31'
+  record:
+  - class: SignalRecord
+    module_path: qlib.workflow.record_temp
+    kwargs:
+      model: <MODEL>
+      dataset: <DATASET>
+  - class: SigAnaRecord
+    module_path: qlib.workflow.record_temp
+    kwargs:
+      ana_long_short: false
+      ann_scaler: 252
+  - class: PortAnaRecord
+    module_path: qlib.workflow.record_temp
+    kwargs:
+      config: *id002
