@@ -15,7 +15,12 @@ from storage import atomic_json
 
 def run_workflow(config,directory,label='base',uri=None):
     cfg=deepcopy(config);directory=Path(directory)
+    from ml_governance import validate_workflow,claim_evaluation,evaluation_config,validate_feature_contract
+    admission=validate_workflow(cfg)
+    evaluation=claim_evaluation(cfg,directory,label)
+    cfg=evaluation_config(cfg)
     qlib.init(**cfg['qlib_init'])
+    admission.update(validate_feature_contract(cfg,check_expressions=True))
     key=cfg['ml_model_id'];model_config=cfg['task']['model']
     if key=='hist':
         from ml_relations import prepare_relations
@@ -39,21 +44,24 @@ def run_workflow(config,directory,label='base',uri=None):
         files['manifest']['prediction_universe']=len(universe)
         files['manifest']['unknown_instruments']=[s for s in universe if s not in index]
         atomic_json(directory/'relations/relations.json',files['manifest'])
+    from safe_execution import configure_execution
+    execution_policy=configure_execution(cfg['qlib_init']['provider_uri'],cfg['port_analysis_config'])
     experiment=directory.name+'_'+label
     with R.start(experiment_name=experiment,uri=Path(uri or directory.parents[1]/'mlruns').resolve().as_uri()):
         recorder=R.get_recorder()
-        recorder.set_tags(model_id=key,model_name=MODELS[key]['name'],feature_set=MODELS[key]['feature'])
+        recorder.set_tags(model_id=key,model_name=MODELS[key]['name'],feature_set=MODELS[key]['feature'],evaluation_stage=evaluation['stage'],research_status=admission['status'])
         R.log_params(**flatten_dict({'model_id':key,'parameters':cfg['ml_parameters']}))
         info={'model_id':key,'model_name':MODELS[key]['name'],'feature_set':MODELS[key]['feature'],
               'segments':cfg['task']['dataset']['kwargs']['segments'],'requested_segments':cfg['ml_segments'],
-              'provider':cfg['qlib_init']['provider_uri'],'parameters':cfg['ml_parameters']}
+              'provider':cfg['qlib_init']['provider_uri'],'parameters':cfg['ml_parameters'],
+              'evaluation':evaluation,'research_admission':admission,'execution_policy':execution_policy}
         from data_access import source_status
         source=source_status(cfg['qlib_init']['provider_uri'])
         info['data_catalog_id']=source.get('catalog_id');info['data_quality_version']=source.get('quality_version')
         info['runtime_versions']={name:version(name) for name in ('pyqlib','lightgbm','xgboost','catboost','torch')}
         code_root=Path(__file__).resolve().parent
         info['code_sha256']={name:hashlib.sha256((code_root/name).read_bytes()).hexdigest()
-            for name in ('ml_registry.py','ml_estimator.py','ml_runner.py','ml_dnn.py','ml_pytorch_gats.py','ml_pytorch_hist.py','ml_catboost_model.py')}
+            for name in ('ml_registry.py','ml_estimator.py','ml_runner.py','ml_dnn.py','ml_pytorch_gats.py','ml_pytorch_hist.py','ml_catboost_model.py','ml_governance.py','safe_execution.py','ml_relations.py','daily_source.py','data_safety.py')}
         if key=='hist':info['relation_snapshot']=files['manifest']
         path=directory/('model_info_'+label+'.json');atomic_json(path,info)
         recorder.log_artifact(str(path),'workbench')
@@ -65,4 +73,5 @@ def run_workflow(config,directory,label='base',uri=None):
         PortAnaRecord(recorder=recorder,config=cfg['port_analysis_config']).generate()
         dataset.config(dump_all=False,recursive=True)
         R.save_objects(dataset=dataset)
-        return {'model_id':key,'recorder_id':recorder.info['id'],'label':label}
+        return {'model_id':key,'recorder_id':recorder.info['id'],'label':label,
+                'evaluation_stage':evaluation['stage'],'research_status':admission['status']}

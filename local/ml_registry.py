@@ -133,6 +133,8 @@ def compose(cfg):
     cfg['task']['model']={'class':'WorkbenchModel','module_path':'ml_estimator','kwargs':{'model_id':model_id,'params':params}}
     b=cfg['port_analysis_config']['backtest'];b.update(start_time=seg['test'][0],end_time=seg['test'][1],benchmark=cfg['benchmark'])
     cfg['task']['record'][-1]['kwargs']['config']=cfg['port_analysis_config']
+    from ml_governance import normalize_evaluation
+    normalize_evaluation(cfg)
     from data_access import init_kwargs
     cfg['qlib_init'].pop('feature_provider',None);cfg['qlib_init'].update(init_kwargs(cfg['qlib_init']['provider_uri']))
     return cfg
@@ -161,6 +163,7 @@ def build_config(base,values):
     for key in ('market','benchmark'):cfg[key]=values.get(key,cfg[key])
     cfg['ml_segments']={key:values.get(key,cfg['ml_segments'][key]) for key in ('train','valid','test')}
     cfg['ml_parameters']=parameters(model_id,values.get('model_params',cfg['ml_parameters']))
+    cfg['ml_evaluation']=values.get('ml_evaluation',cfg.get('ml_evaluation',{'stage':'development','holdout':None}))
     if model_id=='hist':cfg['hist_relation']=values.get('hist_relation',cfg.get('hist_relation',{'source':'bigquant','path':''}))
     strategy=cfg['port_analysis_config']['strategy']['kwargs'];backtest=cfg['port_analysis_config']['backtest']
     for key in ('topk','n_drop'):strategy[key]=int(values.get(key,strategy[key]))

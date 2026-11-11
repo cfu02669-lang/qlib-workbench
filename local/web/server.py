@@ -42,7 +42,15 @@ def validate(c):
     assert b['exchange_kwargs']['deal_price'] in ['open','close','vwap'],'成交价格字段无效'
     dates=(p/'calendars/day.txt').read_text().splitlines()
     assert str(pairs[0][0])>=dates[0] and str(pairs[-1][1])<=dates[-1],'实验日期超出数据日历范围'
-    validate_reference_range(c['qlib_init']['provider_uri'],seg['test'][1],c['market'],c['benchmark'],start=seg['test'][0])
+    # Membership and benchmark admission applies to every requested segment.
+    ranges=c.get('ml_segments',seg)
+    for name,dates in ranges.items():
+        try:validate_reference_range(c['qlib_init']['provider_uri'],dates[1],c['market'],c['benchmark'],start=dates[0])
+        except ValueError as error:raise ValueError(name+'区间：'+str(error)) from error
+    holdout=c.get('ml_evaluation',{}).get('holdout')
+    if holdout:
+        try:validate_reference_range(c['qlib_init']['provider_uri'],holdout[1],c['market'],c['benchmark'],start=holdout[0])
+        except ValueError as error:raise ValueError('最终留出区间：'+str(error)) from error
     return c
 
 def build(v):
@@ -75,6 +83,8 @@ def launch(kind,payload):
             payload=normalize(payload)
         # Validate before creating persistent task metadata.
         prepared=build(payload) if kind in ['check','backtest','stress','rolling'] else None
+        if kind in ('stress','rolling') and prepared.get('ml_evaluation',{}).get('stage')=='final_holdout':
+            raise ValueError('最终留出验收只运行一次；滚动和成本调试请使用开发阶段')
         jid=uuid.uuid4().hex[:12];d=JOBS/jid;d.mkdir()
         if kind=='independent':atomic_text(d/'strategy.py',payload['code'])
         if prepared is not None:atomic_text(d/'workflow.yaml',yaml.safe_dump(prepared,allow_unicode=True,sort_keys=False))
@@ -138,7 +148,7 @@ def runs():
                 if x.is_file():
                     try:value=float(x.read_text().splitlines()[-1].split()[1]);metrics[str(x.relative_to(d/'metrics'))]=value if math.isfinite(value) else None
                     except (ValueError,IndexError):pass
-            out.append({'id':d.name,'label':identity.get('model_name','Qlib 实验'),'model_id':identity.get('model_id','lightgbm'),'feature_set':identity.get('feature_set','Alpha158'),'source':'mlflow','period':(identity['segments']['test'][0]+' — '+identity['segments']['test'][1]) if identity.get('segments') else '见机器学习配置','status':m.get('status'),'started':m.get('start_time'),'metrics':metrics,'artifacts':[str(x.relative_to(d/'artifacts')).replace('\\','/') for x in (d/'artifacts').rglob('*') if x.is_file()]})
+            out.append({'id':d.name,'label':identity.get('model_name','Qlib 实验'),'model_id':identity.get('model_id','lightgbm'),'feature_set':identity.get('feature_set','Alpha158'),'evaluation_stage':identity.get('evaluation',{}).get('stage','historical_unclassified'),'research_status':identity.get('research_admission',{}).get('status','historical_unclassified'),'execution_policy':identity.get('execution_policy',{}),'source':'mlflow','period':(identity['segments']['test'][0]+' — '+identity['segments']['test'][1]) if identity.get('segments') else '见机器学习配置','status':m.get('status'),'started':m.get('start_time'),'metrics':metrics,'artifacts':[str(x.relative_to(d/'artifacts')).replace('\\','/') for x in (d/'artifacts').rglob('*') if x.is_file()]})
         except (OSError,ValueError,TypeError,KeyError,AttributeError,yaml.YAMLError) as error:
             note_issue(f,error)
             continue
@@ -178,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             assert self.valid_host(),"无效Host"
             u=urlparse(self.path);q=parse_qs(u.query);path=u.path
-            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8')+'\n\n'+(ROOT/'机器学习模型使用说明.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'ml_models':__import__('ml_registry').catalog(),'ml_configs':__import__('ml_registry').profiles(config()),'warnings':diagnostics()})
+            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8')+'\n\n'+(ROOT/'机器学习模型使用说明.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'ml_models':__import__('ml_registry').catalog(),'ml_configs':__import__('ml_registry').profiles(config()),'data_safety':__import__('data_access').bigquant_safety_status(next((d['provider'] for d in databases() if d['id']=='bigquant'),None)),'warnings':diagnostics()})
             if path=='/api/strategy-library':
                 from independent import strategies
                 return self.respond(strategies())

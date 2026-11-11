@@ -33,6 +33,7 @@ async function run(){
  assert.equal(vm.runInContext('iw.sid',ctx),'ma5_20');
  assert.deepEqual(Array.from(vm.runInContext('ptChoices().map(s=>s.id)',ctx)),['ma5_20']);
  assert.equal(vm.runInContext('ptRunList().length',ctx),0);
+ assert(vm.runInContext('ptSettings()',ctx).includes('逐日真实限价'));assert(!vm.runInContext('ptSettings()',ctx).includes('data-pt-setting="limit_threshold"'));
  console.log('PASS: two page templates, bound readonly providers, isolated params, result filters, async job ownership, parameter copy');
 }
 run().catch(e=>{console.error(e);process.exitCode=1});

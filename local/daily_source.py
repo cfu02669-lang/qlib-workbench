@@ -37,6 +37,9 @@ class DailyFeatureProvider(FeatureProvider):
             if not partition:
                 continue
             path=Path(partition['path'])
+            if manifest.get('database_id')=='bigquant':
+                from data_safety import verify_registered_file
+                verify_registered_file(path,provider=Path(manifest['source_root']).parent)
             stat=path.stat()
             if (stat.st_size,stat.st_mtime_ns)!=(partition['size'],partition['mtime_ns']):
                 raise ValueError('整合日线分区已变化，请重建日线入口')
@@ -77,6 +80,9 @@ class DailyFeatureProvider(FeatureProvider):
         if str(freq).lower() not in ('day','1day','1d'):
             raise ValueError('当前数据库仅支持日线；分钟数据库已停用')
         root,manifest,calendar,spans=self._root()
+        if manifest.get('database_id')=='bigquant':
+            from data_safety import reject_retired_alias
+            reject_retired_alias(instrument)
         start=max(0,int(start_index));end=min(len(calendar)-1,int(end_index))
         if end<start:
             return pd.Series(dtype=np.float32)
@@ -93,6 +99,9 @@ class DailyFeatureProvider(FeatureProvider):
                 path=(base/reference['indices'][code]['path']).resolve()
                 if not path.is_relative_to(base):
                     raise ValueError('指数引用越界')
+                if manifest.get('database_id')=='bigquant':
+                    from data_safety import verify_registered_file
+                    verify_registered_file(path,provider=root)
                 data=pd.read_parquet(path)
             else:
                 data=self._stock(manifest,calendar,spans,code,first,calendar[end].year)

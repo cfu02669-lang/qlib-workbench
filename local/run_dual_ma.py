@@ -71,6 +71,8 @@ def execute(settings, strategy_file=None, output=None):
         exchange['limit_threshold']=(f'{quality_gate}($prev_close <= 0) | ({price}/$prev_close >= {1+threshold})',
                                      f'{quality_gate}($prev_close <= 0) | ({price}/$prev_close <= {1-threshold})')
 
+    from safe_execution import safe_exchange_kwargs, VERSION as EXECUTION_SAFETY_VERSION
+    exchange=safe_exchange_kwargs(v['provider'],v['start'],end,exchange)
     portfolio,_=backtest(start_time=v['start'],end_time=end,strategy=strategy,executor=executor,
         account=v['cash'],benchmark=pd.Series(0.,index=pd.DatetimeIndex(D.calendar(start_time=v['start'],end_time=end,freq=freq))) if minute or not v.get('benchmark') else v['benchmark'],exchange_kwargs=exchange)
     report,positions=portfolio['1day' if not minute else freq]
@@ -113,7 +115,7 @@ def execute(settings, strategy_file=None, output=None):
        'golden_crosses':sum(int(x.get('cross',0))==1 for x in signals),'death_crosses':sum(int(x.get('cross',0))==-1 for x in signals),
        'buy_signals':sum(x.get('signal')=='buy' for x in signals),'sell_signals':sum(x.get('signal')=='sell' for x in signals),
        'net_return':perf['net_return'],'max_drawdown':perf['max_drawdown'],'performance':perf,'ledger_complete':True,
-       'code_sha256':hashlib.sha256(code.encode()).hexdigest(),'output':str(out),'settings':v,'data_catalog_id':data_source.get('catalog_id'),'data_quality_version':data_source.get('quality_version'),'pit_signal_timing':timing}
+       'code_sha256':hashlib.sha256(code.encode()).hexdigest(),'output':str(out),'settings':v,'data_catalog_id':data_source.get('catalog_id'),'data_quality_version':data_source.get('quality_version'),'pit_signal_timing':timing,'execution_safety':{'version':EXECUTION_SAFETY_VERSION,'real_limits':data_source.get('database_id')=='bigquant','delisting_policy':'stop_unresolved_held_terminal_value' if data_source.get('database_id')=='bigquant' else 'legacy_contract'}}
     # Completion marker is published last, atomically.
     summary=json_value(summary)
     atomic_json(out/'summary.json',summary)

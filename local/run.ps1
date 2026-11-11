@@ -1,4 +1,6 @@
-param([ValidateSet("check","backtest")][string]$Action = "check")
+param([ValidateSet("check","backtest")][string]$Action = "check", [string]$Model = "lightgbm")
 $ErrorActionPreference = "Stop"
-& "$PSScriptRoot\..\.venv\Scripts\python.exe" "$PSScriptRootun.py" $Action
+$localPython = Join-Path $PSScriptRoot '..\.venv\Scripts\python.exe'
+$localRunner = Join-Path $PSScriptRoot 'run.py'
+& $localPython $localRunner $Action --model $Model
 exit $LASTEXITCODE

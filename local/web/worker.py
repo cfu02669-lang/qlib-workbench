@@ -73,12 +73,24 @@ def run(kind,d):
         frame=D.features(stocks,fields,start_time=v['start'],end_time=end,freq=freq);assert len(frame)<=100000,'查询范围过大'
         frame.to_csv(d/'query.csv',encoding='utf-8-sig');save(d,{'rows':len(frame),'missing':int(frame.isna().sum().sum()),'sample':json.loads(frame.head(100).reset_index().to_json(orient='records',date_format='iso')),'csv':str(d/'query.csv')});return
     cfg=yaml.safe_load((d/'workflow.yaml').read_text(encoding='utf-8'))
+    if not cfg.get('ml_model_id'):
+        from ml_registry import parameters,compose,MODELS
+        native=cfg['task']['model']['kwargs']
+        names={f['key'] for f in MODELS['lightgbm']['fields']}
+        cfg['ml_model_id']='lightgbm';cfg['ml_schema_version']=1
+        cfg['ml_parameters']=parameters('lightgbm',{k:v for k,v in native.items() if k in names})
+        cfg['ml_segments']=copy.deepcopy(cfg['task']['dataset']['kwargs']['segments'])
+        cfg['ml_evaluation']={'stage':'development','holdout':None}
+        compose(cfg)
+    from ml_governance import validate_workflow
+    validate_workflow(cfg)
+    if kind in ('stress','rolling') and cfg.get('ml_evaluation',{}).get('stage')=='final_holdout':
+        raise ValueError('最终留出验收不允许批量成本或滚动调试，请使用开发阶段')
     if kind=='check':
         qlib.init(**cfg['qlib_init']);cal=D.calendar(freq='day');pool=cfg['task']['dataset']['kwargs']['handler']['kwargs']['instruments'];stocks=pool if isinstance(pool,list) else D.list_instruments(D.instruments(pool),as_list=True)
         assert stocks,'股票池为空'
         seg=cfg['task']['dataset']['kwargs']['segments']['test'];frame=D.features(stocks[:5],['$close','$volume'],start_time=seg[0],end_time=seg[1]);assert frame['$close'].notna().any(),'样本没有有效行情'
         save(d,{'version':qlib.__version__,'calendar_start':cal[0],'calendar_end':cal[-1],'stocks':len(stocks),'sample_rows':len(frame),'sample_missing':int(frame.isna().sum().sum()),'scope':'抽样5只股票，不代表全库质量审计','sample':json.loads(frame.head(15).reset_index().to_json(orient='records',date_format='iso'))});return
-    from qlib.cli.run import workflow
     plans=[('base',cfg)]
     if kind=='stress':
         plans=[]
@@ -105,11 +117,8 @@ def run(kind,d):
     results=[]
     for label,c in plans:
         path=d/(label+'.yaml');path.write_text(yaml.safe_dump(c,allow_unicode=True,sort_keys=False),encoding='utf-8');print('开始实验',label,flush=True)
-        if c.get('ml_model_id'):
-            from ml_runner import run_workflow
-            result=run_workflow(c,d,label,ROOT/'mlruns');results.append({**result,'config':str(path)})
-        else:
-            workflow(str(path),experiment_name=d.name+'_'+label,uri_folder='mlruns');results.append({'label':label,'config':str(path)})
+        from ml_runner import run_workflow
+        result=run_workflow(c,d,label,ROOT/'mlruns');results.append({**result,'config':str(path)})
     save(d,{'completed':results,'note':'结果已保存至mlruns，可在实验结果页面对比；此流程不连接券商。'})
 if __name__=='__main__':
     with managed_worker(Path(sys.argv[2])):

@@ -14,16 +14,29 @@ def main():
     import argparse
     parser=argparse.ArgumentParser()
     parser.add_argument("action",choices=["check","backtest"],default="check",nargs="?")
+    parser.add_argument("--model",default="lightgbm")
     args=parser.parse_args()
     import yaml
     from data_access import init_kwargs,source_status
-    cfg=yaml.safe_load((ROOT/'workflow.yaml').read_text(encoding='utf-8'))
+    from web.server import build
+    cfg=build({'model_id':args.model})
     provider=Path(cfg['qlib_init']['provider_uri']);provider=provider if provider.is_absolute() else ROOT/provider
     if not (provider/"calendars"/"day.txt").exists():
         raise SystemExit("Missing Qlib data: "+str(provider))
     if args.action=="backtest":
-        from qlib.cli.run import workflow
-        workflow(str(ROOT/"workflow.yaml"),experiment_name="local_alpha158_demo",uri_folder="mlruns")
+        from web.server import launch
+        from job_manager import job_state
+        import time
+        job=launch('backtest',{'model_id':args.model})
+        directory=ROOT/'jobs'/job['id']
+        print('后台任务',job['id'],flush=True)
+        while True:
+            current=job_state(directory)
+            if current['status'] not in ('running','starting'):
+                print(json.dumps(current,ensure_ascii=False))
+                if current['status']!='success':raise SystemExit('回测失败，见任务日志：'+str(directory/'log.txt'))
+                break
+            time.sleep(1)
     else:
         qlib.init(**init_kwargs(provider))
         cal=D.calendar(freq="day")

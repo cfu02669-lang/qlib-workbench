@@ -17,7 +17,16 @@ for(const model of fixture.ml_models){
  if(model.id==='ols')assert(!html.includes('name="param_num_boost_round"'));
  if(model.id==='hist')assert(html.includes('relation_source'));
  assert.equal(vm.runInContext('state.ml_models.length',ctx),14);
+ assert(html.includes('name="evaluation_stage"'));assert(html.includes('name="holdout_start"'));assert(html.includes('已用于训练'));
 }
 vm.runInContext("mlDrafts.ridge=mlInitial('ridge');mlDrafts.lasso=mlInitial('lasso');mlDrafts.ridge.model_params.alpha=5",ctx);
 assert.equal(vm.runInContext('mlDrafts.lasso.model_params.alpha',ctx),.001);
 console.log('PASS: fourteen model pages, model-specific fields, relation input and isolated drafts');
+
+vm.runInContext("state.databases=[{id:'bigquant',provider:'data/cn_day_history'}];mlSelected='lightgbm';renderMLConfig()",ctx);assert(el('#page').innerHTML.includes('本库逐日真实上下限价'));
+
+ctx.formEntries={model_id:'ridge',param_alpha:'2',evaluation_stage:'final_holdout',holdout_start:'2024-01-02',holdout_end:'2024-12-27',train_start:'2018-01-02',train_end:'2019-12-27',valid_start:'2020-01-03',valid_end:'2020-12-28',test_start:'2021-01-05',test_end:'2021-12-31'};
+ctx.FormData=class { [Symbol.iterator](){return Object.entries(ctx.formEntries)[Symbol.iterator]()} };
+vm.runInContext("mlSelected='ridge'",ctx);const submitted=vm.runInContext('mlValues()',ctx);
+assert.equal(submitted.ml_evaluation.stage,'final_holdout');assert.deepEqual(Array.from(submitted.ml_evaluation.holdout),['2024-01-02','2024-12-27']);assert.equal(submitted.model_params.alpha,'2');assert(!Object.hasOwn(submitted,'evaluation_stage'));assert(!Object.hasOwn(submitted,'holdout_start'));
+console.log('PASS: final evaluation form serializes stage, dates and model parameters');

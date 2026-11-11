@@ -5,7 +5,7 @@ import pandas as pd
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from settlement import SettlementExecutor,build_settlements
-from qlib.backtest.executor import SimulatorExecutor
+from safe_execution import SafeSimulatorExecutor as SimulatorExecutor
 from qlib.backtest.decision import Order
 
 class Position:

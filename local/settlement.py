@@ -4,11 +4,11 @@ from pathlib import Path
 import json, math
 import numpy as np
 import pandas as pd
-from qlib.backtest.executor import SimulatorExecutor
+from safe_execution import SafeSimulatorExecutor
 from qlib.backtest.decision import Order
 
 
-class SettlementExecutor(SimulatorExecutor):
+class SettlementExecutor(SafeSimulatorExecutor):
     """Capture only real executor results, never strategy planning simulations."""
     def __init__(self, *args, **kwargs):
         self.executions = []

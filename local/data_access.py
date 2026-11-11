@@ -16,6 +16,9 @@ def init_kwargs(provider,**extra):
     if marker.exists():
         m=json.loads(marker.read_text(encoding='utf-8'))
         if m.get('status')!='ready':raise ValueError('历史分钟索引尚未完成')
+        if m.get('bigquant_reference'):
+            from data_safety import validate_safety_registry
+            validate_safety_registry(p,deep=True)
         options['feature_provider']=m['feature_provider']
     return options
 
@@ -106,6 +109,9 @@ def read_integrated_daily(start, end, *, codes=None, provider=None):
         raise ValueError('整合日线路径无效')
     filters=[('day','>=',a),('day','<=',b)]
     if codes:
+        if source_status(provider).get('database_id')=='bigquant':
+            from data_safety import reject_retired_alias
+            for code in codes:reject_retired_alias(code)
         filters.append(('code','in',list(codes)))
     return pd.read_parquet(paths,filters=filters).sort_values(['day','code']).reset_index(drop=True) if paths else pd.DataFrame()
 
@@ -156,16 +162,22 @@ def bigquant_catalog(provider=None):
     return root,json.loads(manifest.read_text(encoding='utf-8'))
 
 
-def read_bigquant_table(table, *, columns=None, filters=None, start=None, end=None, provider=None):
+def read_bigquant_table(table, *, columns=None, filters=None, start=None, end=None, provider=None, raw_audit=False):
     """Read verified source Parquets with partition pruning; ML factor tables deferred."""
     import pandas as pd
     root,catalog=bigquant_catalog(provider)
+    from data_safety import verify_registered_file,quarantine_adjusted
+    if not raw_audit and table in ('cn_stock_basic_info','cn_stock_st','cn_stock_industry'):
+        raise ValueError('该静态快照含事后信息；历史研究须使用read_bigquant_as_of，原始证据核查须显式raw_audit=True')
+    verify_registered_file(root/source_status(provider)['bigquant_reference']['manifest'],provider)
     info=catalog['tables'].get(table)
     if info is None:
         raise ValueError('未知 BigQuant 表：'+str(table))
     if info['verification']!='all_partition_hashes_and_row_counts_verified':
         raise ValueError('机器学习因子表暂只登记，尚未解压接入')
     selected=[];query=list(filters or [])
+    projected=list(columns) if columns is not None else None
+    requested=(list(dict.fromkeys(projected+['date','instrument'])) if table=='cn_stock_bar1d' and not raw_audit and projected is not None else projected)
     if start is not None or end is not None:
         if 'date' not in info['columns']:
             raise ValueError('该表为快照表，没有 date 列，不能按历史日期查询')
@@ -180,8 +192,14 @@ def read_bigquant_table(table, *, columns=None, filters=None, start=None, end=No
         stat=path.stat()
         if (stat.st_size,stat.st_mtime_ns)!=(part['size'],part['mtime_ns']):
             raise ValueError('BigQuant 分区发生变更，需要重新验收')
-        selected.append(pd.read_parquet(path,columns=columns,filters=query or None))
-    return pd.concat(selected,ignore_index=True) if selected else pd.DataFrame(columns=columns or info['columns'])
+        verify_registered_file(path,provider)
+        selected.append(pd.read_parquet(path,columns=requested,filters=query or None))
+    frame=pd.concat(selected,ignore_index=True) if selected else pd.DataFrame(columns=requested or info['columns'])
+    if table=='cn_stock_bar1d' and not raw_audit:frame=quarantine_adjusted(frame,provider)
+    if projected is not None:frame=frame[projected]
+    frame.attrs.update(research_allowed=not raw_audit,formal_pit_certified=False,source_vintage_verified=False,
+        price_policy='vendor_source_audit_only' if raw_audit else 'immutable_research_snapshot',raw_audit=bool(raw_audit))
+    return frame
 
 
 def bigquant_members_as_of(day, market='csi1000', *, provider=None):
@@ -196,7 +214,100 @@ def bigquant_members_as_of(day, market='csi1000', *, provider=None):
         raise ValueError('该日期不在直接成分快照覆盖范围：'+day)
     path=Path(info['path']).resolve()
     if not path.is_relative_to(root):raise ValueError('成分快照路径越界')
+    from data_safety import verify_registered_file
+    verify_registered_file(path,provider)
     frame=pd.read_parquet(path,filters=[('date','=',pd.Timestamp(day))])
     if frame.duplicated(['date','member_code']).any() or len(frame)!=count:
         raise ValueError('该日期成分快照缺失、不完整或重复：'+day)
     return sorted(c[-2:]+c[:6] for c in frame.member_code)
+
+
+
+def bigquant_safety_status(provider=None):
+    """Public admission summary for UI, without exposing files or pretending PIT certification."""
+    from data_safety import validate_safety_registry
+    status=source_status(provider)
+    if not status.get('bigquant_reference'):return {'ready':False,'status':'not_applicable','source_vintage_verified':False}
+    try:
+        result=validate_safety_registry(status['provider'])
+        return {**result,'ready':True,'quarantine_count':result['quarantined_adjusted_rows'],'source_vintage_verified':False}
+    except (OSError,ValueError,KeyError) as error:
+        return {'ready':False,'status':'not_ready','source_vintage_verified':False,'error':str(error)}
+
+
+def validate_reference_segments(provider,segments,market=None,benchmark=None):
+    from data_safety import validate_reference_segments as validate
+    return validate(provider,segments,market,benchmark)
+
+
+def read_bigquant_adjusted_daily(start,end,*,instruments=None,provider=None):
+    """Only the registered canonical raw*same-row-factor convention, never mixed vendor factors."""
+    import numpy as np
+    from data_safety import validate_safety_registry,_normalize
+    contract=validate_safety_registry(provider)
+    query=[]
+    if instruments:query=[('instrument','in',[c[2:]+'.'+c[:2] for c in map(_normalize,instruments)])]
+    fields=['date','instrument','open','high','low','close','volume','amount','adjust_factor']
+    frame=read_bigquant_table('cn_stock_real_bar1d',columns=fields,filters=query,start=start,end=end,provider=provider)
+    factor=frame.adjust_factor
+    if (~np.isfinite(factor)|factor.le(0)).any():raise ValueError('复权因子非法，禁止研究输入')
+    for field in ['open','high','low','close']:frame[field]=frame[field]*factor
+    frame['volume']=frame.volume/factor
+    frame['vwap']=frame.amount/frame.volume.where(frame.volume.gt(0))
+    frame.attrs.update(canonical_price_policy=contract['canonical_price_policy'],formal_pit_certified=False,research_allowed=True)
+    return frame
+
+
+def _research_cutoff(as_of):
+    import re,pandas as pd
+    from pit import shanghai_time
+    timestamp=shanghai_time(as_of)
+    # A plain trading date means its completed session; a timestamp is an actual clock cutoff.
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',str(as_of)) and timestamp<timestamp.normalize()+pd.Timedelta(hours=15):
+        timestamp-=pd.Timedelta(days=1)
+    return timestamp.normalize()
+
+
+def read_bigquant_as_of(table,as_of,*,columns=None,instruments=None,provider=None,start=None):
+    """Conservative effective-date projections; source publication vintage remains uncertified."""
+    import pandas as pd
+    from data_safety import _normalize,resolve_symbol_as_of,validate_safety_registry
+    provider=provider or active_provider();validate_safety_registry(provider)
+    cutoff=_research_cutoff(as_of);allowed={
+        'cn_stock_basic_info':{'instrument','list_date'},
+        'cn_stock_st':{'date','instrument','st_status','is_risk_warning'},
+        'cn_stock_status':{'date','instrument','st_status','is_risk_warning','suspended','price_limit_status','exdr'},
+        'cn_stock_dividend':{'date','instrument','publish_date','register_date','ex_date','bonus_rate','conversed_rate','cash_before_tax','cash_after_tax'},
+        'cn_stock_allotment':{'date','instrument','publish_date','register_date','exright_date','allotment_price','allotment_rate','allotment_shares'},
+        'cn_stock_industry_component':{'date','instrument','industry','industry_level1_code','industry_level2_code','industry_level3_code'},
+    }
+    if table not in allowed:raise ValueError('该表未通过历史研究字段准入，请使用基础行情或专门的as-of适配')
+    selected=list(columns) if columns is not None else (['instrument','list_date'] if table=='cn_stock_basic_info' else sorted(allowed[table]))
+    if not set(selected)<=allowed[table]:raise ValueError('请求字段缺少历史可得时点，禁止回填：'+','.join(sorted(set(selected)-allowed[table])))
+    normalized=[resolve_symbol_as_of(c,cutoff)['canonical'] for c in (instruments or [])]
+    query=[('instrument','in',[c[2:]+'.'+c[:2] for c in normalized])] if normalized else []
+    if table=='cn_stock_basic_info':
+        frame=read_bigquant_table(table,columns=['instrument','list_date'],filters=query,provider=provider,raw_audit=True)
+        frame=frame.loc[frame.list_date.notna()&frame.list_date.le(cutoff)].copy()
+        frame['_canonical']=frame.instrument.map(lambda code:resolve_symbol_as_of(code,cutoff)['canonical'])
+        frame['_canonical_row']=frame.instrument.map(_normalize).eq(frame['_canonical'])
+        frame=frame.sort_values('_canonical_row',ascending=False).drop_duplicates('_canonical').drop(columns=['_canonical','_canonical_row'])
+    elif table=='cn_stock_st':
+        calendar=pd.DatetimeIndex(pd.to_datetime((Path(source_status(provider)['provider'])/'calendars/day.txt').read_text().splitlines()))
+        previous=calendar[calendar<=cutoff]
+        frame=(read_bigquant_table('cn_stock_status',columns=sorted(allowed[table]),filters=query,start=previous[-1].date().isoformat(),end=previous[-1].date().isoformat(),provider=provider) if len(previous) else pd.DataFrame(columns=sorted(allowed[table])))
+    else:
+        required=set(selected)|{'date','instrument'}
+        if table in ('cn_stock_dividend','cn_stock_allotment'):required|={'publish_date','ex_date' if table=='cn_stock_dividend' else 'exright_date'}
+        frame=read_bigquant_table(table,columns=sorted(required),filters=query,start=start,end=cutoff.date().isoformat(),provider=provider)
+        if 'publish_date' in frame:frame=frame.loc[frame.publish_date.notna()&frame.publish_date.le(cutoff)].copy()
+        if table in ('cn_stock_dividend','cn_stock_allotment'):
+            event='ex_date' if table=='cn_stock_dividend' else 'exright_date'
+            frame=frame.loc[frame[event].notna()&frame[event].le(cutoff)].copy()
+    if 'instrument' in frame:
+        def historic(code):
+            resolved=resolve_symbol_as_of(code,cutoff)['historical'];return resolved[2:]+'.'+resolved[:2]
+        frame['instrument']=frame.instrument.map(historic)
+    frame=frame[selected].reset_index(drop=True)
+    frame.attrs.update(research_allowed=True,formal_pit_certified=False,source_vintage_verified=False,certification='research_not_certified',as_of_session=cutoff.date().isoformat(),projection='effective_date_only_no_future_snapshot_fields')
+    return frame
