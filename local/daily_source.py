@@ -30,7 +30,9 @@ class DailyFeatureProvider(FeatureProvider):
             self._roots[root]=(manifest,calendar,spans)
         return root,*self._roots[root]
 
-    def _stock(self,manifest,calendar,spans,code,first,last):
+    cache_size=4
+
+    def _read_parts(self,manifest,code,first,last):
         pieces=[]
         for year in range(first,last+1):
             partition=manifest['partitions'].get(str(year))
@@ -47,6 +49,10 @@ class DailyFeatureProvider(FeatureProvider):
                                               ('day','<=',manifest['last_day'])])
             if not frame.empty:
                 pieces.append(frame)
+        return pieces
+
+    def _stock(self,manifest,calendar,spans,code,first,last):
+        pieces=self._read_parts(manifest,code,first,last)
         if not pieces or code not in spans:
             return pd.DataFrame()
         data=pd.concat(pieces,ignore_index=True)
@@ -137,7 +143,7 @@ class DailyFeatureProvider(FeatureProvider):
                 data=data.loc[positions>=0].copy()
                 data.index=positions[positions>=0]
             self._frames[key]=data
-            while len(self._frames)>4:
+            while len(self._frames)>self.cache_size:
                 self._frames.popitem(last=False)
         else:
             self._frames.move_to_end(key)

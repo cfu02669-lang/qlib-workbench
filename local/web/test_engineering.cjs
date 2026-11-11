@@ -36,7 +36,7 @@ async function main(){
  run("iw.runId='local:historical';iw.detail={};iw.dirty=false");
  ctx.api=async url=>{assert(url.startsWith('/api/strategy-snapshot?id='));return snapshot};
  await run('ptRestore()');assert(run('iw.code').includes('SH601857'));assert.equal(run('iw.snapshotProvenance.run_id'),'local:historical');
- assert(!Object.hasOwn(run('ptRequestParams()'),'stock')); // Historical params live in visible code, never a hidden form.
+ assert(Object.hasOwn(run('ptRequestParams()'),'stock')); // Historical params live in visible code, never a hidden form.
 
  // A slow snapshot request must not replace code typed while it was in flight.
  run("iw.dirty=false;iw.sid='';iw.code='before loading'");

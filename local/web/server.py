@@ -169,13 +169,14 @@ def runs():
                             except (ValueError,TypeError):continue
                             if math.isfinite(value):metrics['qlib_risk.'+row[0]]=value
             out.append({'id':'local:'+d.name,'label':((m.get('strategy_name') or '双均线') + ('' if f"MA{m.get('short_days',5)}/MA{m.get('long_days',20)}" in (m.get('strategy_name') or '') else ('' if m.get('strategy_kind','ma')!='ma' else f" MA{m.get('short_days',5)}/MA{m.get('long_days',20)}")) + f" · {m.get('stock','')}"),
-                        'source':'local','strategy_branch':m.get('strategy_branch',settings.get('strategy_branch','free')),'strategy_kind':m.get('strategy_kind','ma'),'database_id':m.get('database_id',settings.get('database_id','historical')),'database_name':m.get('database_name','分库前历史数据'),'execution_frequency':m.get('execution_frequency','day'),'period':str(settings.get('start',''))+' — '+str(settings.get('end','')),
+                        'source':'local','universe_mode':m.get('universe_mode','code' if settings.get('configuration_mode')=='code' else 'single'),'universe_count':m.get('universe_count',len(m.get('codes',[])) or 1),'strategy_branch':m.get('strategy_branch',settings.get('strategy_branch','free')),'strategy_kind':m.get('strategy_kind','ma'),'database_id':m.get('database_id',settings.get('database_id','historical')),'database_name':m.get('database_name','分库前历史数据'),'execution_frequency':m.get('execution_frequency','day'),'period':str(settings.get('start',''))+' — '+str(settings.get('end','')),
                         'status':3,'started':stamp,'metrics':metrics,
                         'artifacts':sorted(x.name for x in d.iterdir() if x.is_file())})
         except (OSError,ValueError,TypeError,KeyError,AttributeError) as error:
             note_issue(f,error)
             continue
     for result in out:
+        if result.get('source')=='local' and result.get('universe_mode')=='all':result['label']=result['label'].replace(' · ALL','')+' · 全市场组合（'+str(result['universe_count'])+'只）'
         if result.get('source')=='local' and result.get('execution_frequency','day')!='day':result['label']+=' · '+result['execution_frequency']+'撮合'
     return sorted(out,key=lambda r:r['started'] or 0,reverse=True)
 

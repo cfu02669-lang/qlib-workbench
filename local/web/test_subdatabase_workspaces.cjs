@@ -10,13 +10,13 @@ vm.runInContext(fs.readFileSync('web/independent.js','utf8'),ctx);
 vm.runInContext(`state={databases:[{id:'legacy_three',name:'三来源整合库',provider:'/legacy',sources:['历史原库','CSMAR','CNRDS'],first_day:'2009-01-05',last_day:'2026-09-30'},{id:'bigquant',name:'BigQuant 独立库',provider:'/bigquant',sources:['BigQuant'],first_day:'2016-11-07',last_day:'2026-11-06'}],runs:[{id:'legacy-result',source:'local',database_id:'legacy_three'},{id:'bigquant-result',source:'local',database_id:'bigquant'},{id:'archive-result',source:'local',database_id:'historical'}],config:{qlib_init:{provider_uri:'/mixed'}}};iwModes.legacy_three=iwModes.bigquant='free';ptLibrary=ptLines=ptBind=ptSummary=ptDetails=ptCharts=()=>{};ptSelectRun=async()=>{};toast=()=>{};for(const w of Object.values(iwWorkspaces)){w.code='shared code';w.library=[{id:'ma5_20',name:'双均线',code:'shared code',builtin:true},{id:'rsi_wilder',name:'RSI Wilder',code:'RSI code',builtin:true,strategy_kind:'rsi'}]}`,ctx);
 async function run(){
  vm.runInContext("tab='results'",ctx);await vm.runInContext('renderIndependentWorkspace()',ctx);
- let html=el('#page').innerHTML;assert(html.includes('data-database="legacy_three"'));assert(html.includes('三来源整合库'));assert(!html.includes('<details class="pt-settings">'));assert(!html.includes('data-pt-setting="stock"'));assert(!html.includes('data-pt-setting="short_window"'));assert(!html.includes('data-pt-setting="risk"'));assert(!html.includes('data-pt-setting="deal_price"'));
+ let html=el('#page').innerHTML;assert(html.includes('data-database="legacy_three"'));assert(html.includes('三来源整合库'));assert(!html.includes('<details class="pt-settings">'));assert(html.includes('data-pt-setting="stock"'));assert(html.includes('id="pt-universe-mode"'));assert(!html.includes('data-pt-setting="short_window"'));assert(!html.includes('data-pt-setting="risk"'));assert(!html.includes('data-pt-setting="deal_price"'));
  assert.deepEqual(Array.from(vm.runInContext('ptRunList().map(r=>r.id)',ctx)),['legacy-result']);
  vm.runInContext("iw.params.cash=123456;tab='bigquantresults'",ctx);await vm.runInContext('renderIndependentWorkspace()',ctx);
  html=el('#page').innerHTML;assert(html.includes('data-database="bigquant"'));assert(html.includes('BigQuant 独立库'));assert(!html.includes('<details class="pt-settings">'));assert.equal(vm.runInContext('iw.params.cash',ctx),1000000);
  assert.deepEqual(Array.from(vm.runInContext('ptRunList().map(r=>r.id)',ctx)),['bigquant-result']);
  vm.runInContext("tab='results';ptActivate()",ctx);assert.equal(vm.runInContext('iw.params.cash',ctx),123456);
- let finishJob;const pending=new Promise(r=>finishJob=r);ctx.api=async(url,data)=>{if(url==='/api/job'){assert.equal(data.params.database_id,'legacy_three');assert.equal(data.params.provider,'/legacy');for(const field of ['stock','short_window','long_window','risk','deal_price','open_cost','close_cost','min_cost','limit_threshold','rsi_window'])assert(!Object.hasOwn(data.params,field),field+' must be defined by code');return pending}throw Error(url)};
+ let finishJob;const pending=new Promise(r=>finishJob=r);ctx.api=async(url,data)=>{if(url==='/api/job'){assert.equal(data.params.database_id,'legacy_three');assert.equal(data.params.provider,'/legacy');for(const field of ['short_window','long_window','risk','deal_price','open_cost','close_cost','min_cost','limit_threshold','rsi_window'])assert(!Object.hasOwn(data.params,field),field+' must be defined by code');return pending}throw Error(url)};
  vm.runInContext('ptCapture=()=>{}',ctx);const request=vm.runInContext('ptStart()',ctx);
  vm.runInContext("tab='bigquantresults';ptActivate()",ctx);finishJob({id:'job-in-legacy',status:'running'});await request;
  assert.equal(vm.runInContext('iwWorkspaces.legacy_three.job.id',ctx),'job-in-legacy');assert.equal(vm.runInContext('iwWorkspaces.bigquant.job',ctx),null);
@@ -33,6 +33,7 @@ async function run(){
  assert.equal(vm.runInContext('iw.sid',ctx),'ma5_20');
  assert.deepEqual(Array.from(vm.runInContext('ptChoices().map(s=>s.id)',ctx)),['ma5_20']);
  assert.equal(vm.runInContext('ptRunList().length',ctx),0);
+ vm.runInContext("iw.params.universe_mode='all'",ctx);await vm.runInContext('renderIndependentWorkspace()',ctx);assert(el('#page').innerHTML.includes('data-pt-setting="max_positions"'));assert(!el('#page').innerHTML.includes('data-pt-setting="stock"'));assert.equal(vm.runInContext('ptRequestParams().universe_mode',ctx),'all');
  assert(vm.runInContext('ptSettings()',ctx).includes('逐日真实限价'));assert(!vm.runInContext('ptSettings()',ctx).includes('data-pt-setting="limit_threshold"'));
  console.log('PASS: two page templates, bound readonly providers, isolated params, result filters, async job ownership, parameter copy');
 }

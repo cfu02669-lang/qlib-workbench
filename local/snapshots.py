@@ -13,7 +13,10 @@ def load_snapshot(folder, run_id=None):
     if not source.is_file():
         raise ValueError('该旧记录没有策略源码快照，无法保证复现，请新建策略')
     summary = read_object(folder / 'summary.json')
-    settings = summary.get('settings', {})
+    settings = dict(summary.get('settings', {}))
+    if 'universe_mode' not in settings:
+        settings['universe_mode']='code' if settings.get('configuration_mode')=='code' else 'single'
+    settings.setdefault('stock',summary.get('stock','SZ000001'))
     code = source.read_text(encoding='utf-8-sig')
     original_hash = hashlib.sha256(code.encode()).hexdigest()
     expected = summary.get('code_sha256')

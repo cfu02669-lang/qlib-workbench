@@ -79,6 +79,16 @@ def archive_strategy(sid):
 
 def normalize(v):
     p=dict(v)
+    mode=p.get('universe_mode','code' if p.get('strategy_branch')=='free' else 'single')
+    if mode not in ('single','all','code'):raise ValueError('回测范围须为单标的或全市场')
+    if mode=='code' and p.get('strategy_branch')!='free':raise ValueError('代码股票池仅供旧自由代码快照使用')
+    chosen_stock=(p.get('single_stock') or p.get('stock','SZ000001')) if mode=='single' else 'SZ000001'
+    if mode=='all' and chosen_stock=='ALL':chosen_stock='SZ000001'
+    p['universe_mode']=mode
+    raw=p.get('max_positions',5)
+    if isinstance(raw,bool) or not float(raw).is_integer() or not 1<=float(raw)<=1000:raise ValueError('最大持仓数须为1至1000的整数')
+    p['max_positions']=int(raw);p['max_weight']=float(p.get('max_weight',.2))
+    if not math.isfinite(p['max_weight']) or not 0<p['max_weight']<=1:raise ValueError('单股预算比例须在0至1之间')
     # Only explicit new free-code requests opt in; old CLI requests stay compatible.
     from code_strategy import FORM_FIELDS
     code_driven=p.get('strategy_branch')=='free'
@@ -97,7 +107,7 @@ def normalize(v):
     if is_rsi and not code_driven:p['strategy_kind']='rsi'
 
     p['name']=str(p.get('name','双均线')).strip()[:60]
-    p['stock']=str(p.get('stock','SZ000001')).strip().upper()
+    p['stock']=str(chosen_stock).strip().upper()
     if not re.fullmatch('(SH|SZ|BJ)[0-9]{6}',p['stock']):raise ValueError('股票代码格式应为SZ000001、SH600000等')
     for field,default in [('short_window',5),('long_window',20)]:p[field]=int(p.get(field,default))
     if not 1<=p['short_window']<p['long_window']<=500:raise ValueError('均线窗口须为1≤短线<长线≤500')
@@ -154,6 +164,8 @@ def normalize(v):
             if p['rsi_history_start']>=p['start']:raise ValueError('RSI历史起点须早于研究开始日')
     if code_driven:
         for key in FORM_FIELDS:p.pop(key,None)
+        if mode=='single':p['stock']=str(chosen_stock).strip().upper()
+    if mode=='all' and p['freq']!='day':raise ValueError('全市场组合模式目前支持日线')
     return p
 
 
@@ -191,6 +203,9 @@ def result_detail(folder):
     for statement in statements:statement['accounting_explanation']=narrate_day(statement)
     quote=pd.read_csv(folder/'quotes.csv') if (folder/'quotes.csv').exists() else pd.DataFrame()
     perf=summary.get('performance') or performance(report,cash,trades if complete else None)
+    execution_text=('全市场组合：一份总资金共享，逐日历史股票池；逐股独立策略状态，组合持仓与单股预算受约束。股票池见universe.json，不展示单一股票K线作为组合图。' if summary.get('universe_mode')=='all' else '单股或原代码股票池：标的与参数见本次代码和settings，信号时序以核验结果为准。')
+    execution_text+=('BigQuant采用逐日个股真实限价及退市终值保护。' if summary.get('database_id')=='bigquant' else '其他数据源沿用其已保存的执行与统一阈值假设。')
+    execution_text+='K线撮合不包含逐笔排队，本交割单为回测产物，不是券商交割单。'
     def records(frame):return json.loads(frame.reset_index().to_json(orient='records',date_format='iso'))
     return {'summary':summary,'performance':perf,'report':records(report),'signals':records(signals),
             'quotes':records(quote),'settlements':statements,'trades':trades,'complete':complete,
@@ -199,7 +214,7 @@ def result_detail(folder):
               'fees':'fee为Qlib交易引擎返回的总交易费用，当前配置未分项记录佣金/印花税，不能据此拆分。',
               'pnl':'每日盈亏=日末总资产−日初总资产。已实现盈亏用加权平均成本法，含已分摊买入费用和卖出费用。',
               'performance':'年化按252交易日，无风险利率设为0；Alpha为日收益对基准回归截距×252，Beta为协方差/方差；缺少样本或无波动时显示—。卖出胜率按有实际成交的卖出笔数计算，平均持仓按完整平仓周期的交易日数计算。',
-              'execution':('信号、标的与仓位由本次代码快照定义；构造参数及实际交易设置见summary.json的settings。策略未提供可核对的信号日志时，信号时序核验显示incomplete，不视为已验证。行情图展示summary.stock，股票池见summary.codes。' if settings.get('configuration_mode')=='code' else '信号按上一交易日及以前的日均线计算。分钟模板用下一交易日的源分钟撮合，09:30集合竞价及盘后不下单，持仓执行T+1，成交量按设定参与率限制。')+'K线撮合不含逐笔排队，统一涨跌停阈值仍为研究假设；本交割单为回测记录，不是券商正式交割单。'}}
+              'execution':execution_text}}
 
 
 def daily_csv(folder,date):

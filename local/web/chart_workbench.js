@@ -19,7 +19,8 @@ function ptCharts(){
   const indices=new Map(d.report.map((r,i)=>[r.datetime.slice(0,10),i]));
   const quotes=new Map(d.quotes.map(q=>[String(q.datetime).slice(0,10),q]));
   const candles=d.report.map(r=>quotes.get(r.datetime.slice(0,10))||null);
-  const hasQuotes=candles.some(c=>c&&Number.isFinite(c.close)&&c.close>0);
+  const allMarket=d.summary.universe_mode==='all';
+  const hasQuotes=!allMarket&&candles.some(c=>c&&Number.isFinite(c.close)&&c.close>0);
   const markers=iw.showTrades?d.trades.filter(t=>t.adjusted_qty>0&&indices.has(t.date)).map(t=>({...t,index:indices.get(t.date)})):[];
   const lines=[{label:'策略收益',values:strategy,color:'#f2ca55'}];
   if(iw.showBenchmark&&d.performance.benchmark_return!==null)lines.push({label:'基准收益',values:baseline,color:'#d68c6c'});
@@ -33,7 +34,7 @@ function ptCharts(){
     readout:(_,i)=>` · 策略 ${ptPct(strategy[i])}`,
     onHover:row=>{if(ptPage()&&iw.runId===id)ptFollowDay(row.datetime.slice(0,10))},
     onClick:row=>{ptFollowDay(row.datetime.slice(0,10));ptDetails()}});
-  $('#pt-result-note').textContent=`当前结果：${d.summary.settings.start} — ${d.summary.settings.end} · ${d.summary.stock} · ${d.summary.signal_description||'日均线信号'} / ${d.summary.execution_frequency||'day'}撮合。滚轮以指针位置缩放，按住拖动平移，双击或“全部”重置。指针所在日期联动下方${ptHasMinutes(d)?'分钟K线与引擎日内记录':'每日交割单'}。`;
+  $('#pt-result-note').textContent=`当前结果：${d.summary.settings.start} — ${d.summary.settings.end} · ${allMarket?'全市场共享资金组合 · '+d.summary.universe_count+'只':d.summary.stock} · ${d.summary.signal_description||'日均线信号'} / ${d.summary.execution_frequency||'day'}撮合。滚轮以指针位置缩放，按住拖动平移，双击或“全部”重置。指针所在日期联动下方${ptHasMinutes(d)?'分钟K线与引擎日内记录':'每日交割单'}。`;
   $('#pt-candles').disabled=!hasQuotes;
 }
 async function ptLoadMinuteDay(id,day){
