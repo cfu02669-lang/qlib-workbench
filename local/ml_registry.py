@@ -57,6 +57,21 @@ MODELS={
 }
 MODELS['mlp']['description']='沿用Qlib MLP的每日IC评估约定：训练和验证每天至少50只有效股票。'
 
+SEQUENCE_MODELS={'lstm','gru','tcn','transformer','gats','hist'}
+
+def feature_set(cfg):
+    key=cfg['ml_model_id'];value=cfg.get('ml_feature_set',MODELS[key]['feature'])
+    if value not in ('Alpha158',MODELS[key]['feature']):raise ValueError('不支持该模型的特征集')
+    return value
+
+def sequence_length(cfg):
+    if feature_set(cfg)=='Alpha158' and cfg['ml_model_id'] in SEQUENCE_MODELS:
+        value=cfg.get('ml_sequence_length',10)
+        if isinstance(value,bool) or not isinstance(value,int) or not 2<=value<=60:raise ValueError('Alpha158历史序列长度须为2至60个交易日')
+        return value
+    if 'ml_sequence_length' in cfg:raise ValueError('此配置不使用Alpha158历史序列')
+    return None
+
 
 def catalog():
     return [{'id':key,**value,'available':find_spec(value['dependency']) is not None}
@@ -102,7 +117,7 @@ def compose(cfg):
     params=parameters(model_id,cfg['ml_parameters']);cfg['ml_parameters']=params
     dataset=cfg['task']['dataset'];dataset['class']='DatasetH';dataset['module_path']='qlib.data.dataset'
     dataset['kwargs'].pop('step_len',None)
-    handler=dataset['kwargs']['handler'];handler['class']=entry['feature'];handler['module_path']='qlib.contrib.data.handler'
+    handler=dataset['kwargs']['handler'];handler['class']=feature_set(cfg);handler['module_path']='qlib.contrib.data.handler'
     h=handler['kwargs'];seg=deepcopy(cfg.get('ml_segments',dataset['kwargs']['segments']))
     cfg['ml_segments']=deepcopy(seg)
     provider=Path(cfg['qlib_init']['provider_uri']);provider=provider if provider.is_absolute() else ROOT/provider
@@ -131,6 +146,8 @@ def compose(cfg):
     h['label']=['Ref($close,-2)/Ref($close,-1)-1']
     cfg['data_handler_config']=h
     cfg['task']['model']={'class':'WorkbenchModel','module_path':'ml_estimator','kwargs':{'model_id':model_id,'params':params}}
+    if 'ml_feature_set' in cfg:
+        cfg['task']['model']['kwargs'].update(feature_set=feature_set(cfg),sequence_length=sequence_length(cfg))
     b=cfg['port_analysis_config']['backtest'];b.update(start_time=seg['test'][0],end_time=seg['test'][1],benchmark=cfg['benchmark'])
     cfg['task']['record'][-1]['kwargs']['config']=cfg['port_analysis_config']
     from ml_governance import normalize_evaluation
@@ -177,7 +194,11 @@ def validate_model_config(cfg):
     model_id=cfg['ml_model_id'];parameters(model_id,cfg['ml_parameters'])
     if cfg['task']['model']['class']!='WorkbenchModel' or cfg['task']['model']['module_path']!='ml_estimator':raise ValueError('模型入口与注册表不匹配')
     if cfg['task']['model']['kwargs']['model_id']!=model_id or cfg['task']['model']['kwargs']['params']!=cfg['ml_parameters']:raise ValueError('模型参数与分支不一致')
-    if cfg['task']['dataset']['kwargs']['handler']['class']!=MODELS[model_id]['feature']:raise ValueError('模型与特征输入不匹配')
+    if cfg['task']['dataset']['kwargs']['handler']['class']!=feature_set(cfg):raise ValueError('模型与特征输入不匹配')
+    seq=sequence_length(cfg)
+    if 'ml_feature_set' in cfg:
+        kwargs=cfg['task']['model']['kwargs']
+        if kwargs.get('feature_set')!=feature_set(cfg) or kwargs.get('sequence_length')!=seq:raise ValueError('模型输入适配与特征配置不匹配')
     if find_spec(MODELS[model_id]['dependency']) is None:raise ValueError('缺少模型依赖：'+MODELS[model_id]['dependency'])
     if model_id=='hist':
         relation=cfg.get('hist_relation',{})

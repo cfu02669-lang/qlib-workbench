@@ -84,7 +84,8 @@ def validate_feature_contract(config,check_expressions=False):
     if check_expressions:
         from qlib.contrib.data.loader import Alpha158DL,Alpha360DL
         from qlib.data.data import ExpressionD
-        loader=Alpha158DL if MODELS[config['ml_model_id']]['feature']=='Alpha158' else Alpha360DL
+        from ml_registry import feature_set
+        loader=Alpha158DL if feature_set(config)=='Alpha158' else Alpha360DL
         fields,_=loader.get_feature_config()
         future=[field for field in fields if ExpressionD.get_expression_instance(field).get_extended_window_size()[1]>0]
         if future:raise ValueError('特征表达式引用未来行情：'+str(future[:3]))

@@ -9,24 +9,57 @@ import qlib
 from qlib.utils import init_instance_by_config, flatten_dict
 from qlib.workflow import R
 from qlib.workflow.record_temp import SignalRecord,SigAnaRecord,PortAnaRecord
-from ml_registry import MODELS
+from ml_registry import MODELS,feature_set,sequence_length
 from storage import atomic_json
 
+def dataset_contract(value):
+    """Qlib expands processor fit dates in place; compare explicit equivalents."""
+    result=deepcopy(value);h=result['kwargs']['handler']['kwargs']
+    for processor in h.get('infer_processors',[]):
+        if processor.get('class')=='RobustZScoreNorm':
+            p=processor.setdefault('kwargs',{})
+            p.setdefault('fit_start_time',h['fit_start_time']);p.setdefault('fit_end_time',h['fit_end_time'])
+    return result
 
-def run_workflow(config,directory,label='base',uri=None):
+def run_workflow(config,directory,label='base',uri=None,prepared_dataset=None):
     cfg=deepcopy(config);directory=Path(directory)
+    import datetime
+    phase={}
+    def progress(stage,title,detail=''):
+        state={'stage':stage,'title':title,'detail':detail,'label':label,'updated_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        phase.update(stage=stage,title=title)
+        atomic_json(directory/'progress.json',state)
+        print(f'[{title}] {detail}',flush=True)
+    progress('admission','检查数据与配置')
     from ml_governance import validate_workflow,claim_evaluation,evaluation_config,validate_feature_contract
     admission=validate_workflow(cfg)
     evaluation=claim_evaluation(cfg,directory,label)
     cfg=evaluation_config(cfg)
     qlib.init(**cfg['qlib_init'])
     admission.update(validate_feature_contract(cfg,check_expressions=True))
+    from qlib.data import D
+    h=cfg['task']['dataset']['kwargs']['handler']['kwargs'];pool=h['instruments']
+    codes=pool if isinstance(pool,list) else D.list_instruments(D.instruments(pool),start_time=h['start_time'],end_time=h['end_time'],as_list=True)
+    from daily_source import configure_daily_read_cache,DailyFeatureProvider
+    def read_progress(stage,title,detail):
+        if phase.get('stage') in ('features','data_check'):progress(stage,title,detail)
+        else:progress(phase['stage'],phase['title'],detail.replace('仍在计算因子','准备撮合行情'))
+    configure_daily_read_cache(cfg['qlib_init']['provider_uri'],codes,read_progress);DailyFeatureProvider.cache_size=4096
     key=cfg['ml_model_id'];model_config=cfg['task']['model']
     if key=='hist':
         from ml_relations import prepare_relations
         files=prepare_relations(cfg,directory/'relations')
         model_config['kwargs']['relation_files']=files
-    dataset=init_instance_by_config(cfg['task']['dataset'])
+    if prepared_dataset is not None:
+        stored=getattr(prepared_dataset,'_workbench_dataset_config',None)
+        if stored is None or dataset_contract(stored)!=dataset_contract(cfg['task']['dataset']):
+            raise ValueError('缓存样本与当前因子、股票池或时间配置不一致')
+        dataset=prepared_dataset
+    else:
+        from ml_cache import load_or_build
+        dataset,cache=load_or_build(cfg,lambda:init_instance_by_config(deepcopy(cfg['task']['dataset'])),progress)
+        cfg['ml_shared_dataset_sha256']=cache.get('sha256')
+        atomic_json(directory/('cache_'+label+'.json'),cache)
     for segment in ('train','valid','test'):
         frame=dataset.prepare(segment,col_set=['feature','label'],data_key='learn')
         if frame.empty or not frame['label'].notna().any().any():raise ValueError(segment+'没有可训练/评价的有效样本')
@@ -49,9 +82,9 @@ def run_workflow(config,directory,label='base',uri=None):
     experiment=directory.name+'_'+label
     with R.start(experiment_name=experiment,uri=Path(uri or directory.parents[1]/'mlruns').resolve().as_uri()):
         recorder=R.get_recorder()
-        recorder.set_tags(model_id=key,model_name=MODELS[key]['name'],feature_set=MODELS[key]['feature'],evaluation_stage=evaluation['stage'],research_status=admission['status'])
+        recorder.set_tags(model_id=key,model_name=MODELS[key]['name'],feature_set=feature_set(cfg),evaluation_stage=evaluation['stage'],research_status=admission['status'])
         R.log_params(**flatten_dict({'model_id':key,'parameters':cfg['ml_parameters']}))
-        info={'model_id':key,'model_name':MODELS[key]['name'],'feature_set':MODELS[key]['feature'],
+        info={'model_id':key,'model_name':MODELS[key]['name'],'feature_set':feature_set(cfg),'sequence_length':sequence_length(cfg),'shared_dataset_sha256':cfg.get('ml_shared_dataset_sha256'),
               'segments':cfg['task']['dataset']['kwargs']['segments'],'requested_segments':cfg['ml_segments'],
               'provider':cfg['qlib_init']['provider_uri'],'parameters':cfg['ml_parameters'],
               'evaluation':evaluation,'research_admission':admission,'execution_policy':execution_policy}
@@ -61,17 +94,32 @@ def run_workflow(config,directory,label='base',uri=None):
         info['runtime_versions']={name:version(name) for name in ('pyqlib','lightgbm','xgboost','catboost','torch')}
         code_root=Path(__file__).resolve().parent
         info['code_sha256']={name:hashlib.sha256((code_root/name).read_bytes()).hexdigest()
-            for name in ('ml_registry.py','ml_estimator.py','ml_runner.py','ml_dnn.py','ml_pytorch_gats.py','ml_pytorch_hist.py','ml_catboost_model.py','ml_governance.py','safe_execution.py','ml_relations.py','daily_source.py','data_safety.py')}
+            for name in ('ml_registry.py','ml_estimator.py','ml_runner.py','ml_sequence.py','ml_dnn.py','ml_pytorch_gats.py','ml_pytorch_hist.py','ml_catboost_model.py','ml_governance.py','safe_execution.py','ml_relations.py','daily_source.py','data_safety.py')}
         if key=='hist':info['relation_snapshot']=files['manifest']
         path=directory/('model_info_'+label+'.json');atomic_json(path,info)
         recorder.log_artifact(str(path),'workbench')
-        print('训练模型',MODELS[key]['name'],'特征',MODELS[key]['feature'],flush=True)
+        progress('training','训练模型',MODELS[key]['name']+' / '+feature_set(cfg))
         model.fit(dataset)
+        progress('prediction','生成预测与评价',MODELS[key]['name'])
+        if cfg.get('ml_comparison_diagnostics'):
+            import pandas as pd
+            from qlib.contrib.eva.alpha import calc_ic
+            diagnostics={}
+            for segment in ('train','valid','test'):
+                scores=model.predict(dataset,segment=segment)
+                labels=dataset.prepare(segment,col_set='label',data_key='infer').iloc[:,0]
+                ic,ric=calc_ic(scores,labels)
+                diagnostics[segment]={'rows':len(scores),'IC':float(ic.mean()),'RankIC':float(ric.mean())}
+            diagnostic_path=directory/('split_diagnostics_'+label+'.json')
+            atomic_json(diagnostic_path,diagnostics);recorder.log_artifact(str(diagnostic_path),'workbench')
         R.save_objects(**{'params.pkl':model,'task':cfg['task']})
         SignalRecord(model,dataset,recorder).generate()
         SigAnaRecord(recorder=recorder,ana_long_short=False,ann_scaler=252).generate()
+        progress('portfolio','执行组合回测','计算交易费用、净值和风险指标')
         PortAnaRecord(recorder=recorder,config=cfg['port_analysis_config']).generate()
+        progress('saving','保存模型与结果')
         dataset.config(dump_all=False,recursive=True)
         R.save_objects(dataset=dataset)
+        progress('complete','实验完成','训练、预测与组合回测已完成')
         return {'model_id':key,'recorder_id':recorder.info['id'],'label':label,
                 'evaluation_stage':evaluation['stage'],'research_status':admission['status']}

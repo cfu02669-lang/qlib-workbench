@@ -55,3 +55,12 @@ node_modules/
 
 # Local Python runtime (source is tracked separately)
 .venv/
+
+# Local credentials and environment overrides
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+credentials.json
+secrets.json

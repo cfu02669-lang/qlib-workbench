@@ -10,6 +10,14 @@ from qlib.data.data import FeatureProvider
 
 from minute_source import clean_quotes, PRICE_FIELDS, NO_TRADES, REFERENCE_FACTOR_CONFLICT
 
+_READ_CACHE=None
+
+def configure_daily_read_cache(provider,codes,progress=None):
+    """Optional process-local IO cache; retains normal file and price validation."""
+    global _READ_CACHE
+    root=Path(provider).resolve()
+    _READ_CACHE={'root':root,'codes':{str(c)[2:] for c in codes},'years':{},'seen':set(),'progress':progress}
+
 
 class DailyFeatureProvider(FeatureProvider):
     def __init__(self):
@@ -45,8 +53,22 @@ class DailyFeatureProvider(FeatureProvider):
             stat=path.stat()
             if (stat.st_size,stat.st_mtime_ns)!=(partition['size'],partition['mtime_ns']):
                 raise ValueError('整合日线分区已变化，请重建日线入口')
-            frame=pd.read_parquet(path,filters=[('code','=',code[2:]),('day','>=',manifest['first_day']),
-                                              ('day','<=',manifest['last_day'])])
+            cache=_READ_CACHE
+            if cache is not None and cache['root']==Path(manifest['source_root']).resolve().parent and code[2:] in cache['codes']:
+                if year not in cache['years']:
+                    print('缓存日线年度分区',year,flush=True)
+                    if cache['progress']:cache['progress']('features','读取行情并计算因子',f'正在缓存{year}年行情；只读取本次股票池')
+                    all_rows=pd.read_parquet(path)
+                    all_rows=all_rows.loc[all_rows.code.isin(cache['codes'])&all_rows.day.between(manifest['first_day'],manifest['last_day'])]
+                    cache['years'][year]=(all_rows,all_rows.groupby('code',sort=False).indices)
+                all_rows,groups=cache['years'][year];locations=groups.get(code[2:])
+                frame=all_rows.iloc[locations] if locations is not None else all_rows.iloc[:0]
+                if code not in cache['seen']:
+                    cache['seen'].add(code)
+                    if cache['progress']:cache['progress']('features','读取行情并计算因子',f"已读取{len(cache['seen'])}/{len(cache['codes'])}只股票；仍在计算因子")
+            else:
+                frame=pd.read_parquet(path,filters=[('code','=',code[2:]),('day','>=',manifest['first_day']),
+                                                  ('day','<=',manifest['last_day'])])
             if not frame.empty:
                 pieces.append(frame)
         return pieces

@@ -1,3 +1,11 @@
+# Qlib 本地量化研究工作台
+
+本仓库为基于 Microsoft Qlib 的个人定制研究工作台。双数据库回测、14模型实验、启动方式及当前限制见 **[本项目说明](README_WORKBENCH.md)**。行情数据库及本机实验产物未上传。
+
+---
+
+以下保留 Microsoft Qlib 上游项目说明。
+
 [![Python Versions](https://img.shields.io/pypi/pyversions/pyqlib.svg?logo=python&logoColor=white)](https://pypi.org/project/pyqlib/#files)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-lightgrey)](https://pypi.org/project/pyqlib/#files)
 [![PypI Versions](https://img.shields.io/pypi/v/pyqlib)](https://pypi.org/project/pyqlib/#history)

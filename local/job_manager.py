@@ -77,6 +77,10 @@ def job_state(directory):
     path = directory / 'job.json'
     try:
         meta = read_object(path)
+        progress_path=directory/'progress.json'
+        if progress_path.exists():
+            try:meta['progress']=read_object(progress_path)
+            except (OSError,ValueError,TypeError):pass
         if not isinstance(meta.get('status'), str):
             raise ValueError('任务状态无效')
         if meta.get('created') is not None and not isinstance(meta['created'], str):

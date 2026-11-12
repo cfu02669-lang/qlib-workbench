@@ -193,7 +193,7 @@ class HIST(Model):
         x_train_values = x_train.values
         y_train_values = np.squeeze(y_train.values)
         stock_index = stock_index.values
-        stock_index[np.isnan(stock_index)] = 0
+        stock_index = np.nan_to_num(stock_index, nan=0).astype(np.int64)
         self.HIST_model.train()
 
         # organize the train data into daily batches
@@ -218,7 +218,7 @@ class HIST(Model):
         x_values = data_x.values
         y_values = np.squeeze(data_y.values)
         stock_index = stock_index.values
-        stock_index[np.isnan(stock_index)] = 0
+        stock_index = np.nan_to_num(stock_index, nan=0).astype(np.int64)
         self.HIST_model.eval()
 
         scores = []

@@ -15,9 +15,15 @@ def plateau_scheduler(optimizer):
 
 
 class WorkbenchModel(Model):
-    def __init__(self,model_id='lightgbm',params=None,relation_files=None):
+    def __init__(self,model_id='lightgbm',params=None,relation_files=None,feature_set=None,sequence_length=None):
         self.model_id=model_id;self.params=parameters(model_id,params)
         self.relation_files=relation_files;self.estimator=None
+        self.feature_set=feature_set or MODELS[model_id]['feature'];self.sequence_length=sequence_length
+
+    def _dataset(self,dataset):
+        if self.sequence_length is None:return dataset
+        from ml_sequence import Alpha158Sequence
+        return Alpha158Sequence(dataset,self.sequence_length)
 
     def fit(self,dataset,reweighter=None):
         p=dict(self.params);kind=self.model_id;entry=MODELS[kind];fit={}
@@ -39,7 +45,7 @@ class WorkbenchModel(Model):
             hidden=p.pop('hidden_size');options={**p,'GPU':-1,'optimizer':'adam','loss':'mse',
                 'pt_model_kwargs':{'input_dim':158,'layers':(hidden,)},'scheduler':plateau_scheduler}
         else:
-            options={**p,'d_feat':6,'GPU':-1,'loss':'mse','metric':'loss'}
+            options={**p,'d_feat':158 if self.feature_set=='Alpha158' else 6,'GPU':-1,'loss':'mse','metric':'loss'}
             if kind=='transformer':options['n_jobs']=0
             if kind=='hist':
                 if not self.relation_files:raise ValueError('HIST需要先准备训练前关系快照')
@@ -53,11 +59,11 @@ class WorkbenchModel(Model):
         self.estimator=getattr(import_module(module),entry['cls'])(**options)
         accepted=inspect.signature(self.estimator.fit).parameters
         if reweighter is not None and 'reweighter' in accepted:fit['reweighter']=reweighter
-        self.estimator.fit(dataset,**fit)
+        self.estimator.fit(self._dataset(dataset),**fit)
 
     def predict(self,dataset,segment='test'):
         if self.estimator is None:raise ValueError('模型尚未训练')
-        result=self.estimator.predict(dataset,segment=segment)
+        result=self.estimator.predict(self._dataset(dataset),segment=segment)
         if not result.index.is_unique or not np.isfinite(result.to_numpy()).all():raise ValueError('预测结果存在重复索引或非有限分数')
         return result
 
