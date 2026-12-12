@@ -1,0 +1,12 @@
+# Binance execution gates and research handoff — 2026-12-05
+- Binance Stocks (direct U.S. shares/ETFs) is not Binance Spot bStocks or USDⓈ-M TradFi perpetuals. Account eligibility, sub-account access, supported symbols/sessions and API permissions must each be confirmed separately. Do not assume stock borrow or shorting.
+- For the ordinary to VIP 3 tier the current headline per-order USD charge is max(0.17, 0.0005 times notional), rounded up to cents. Model the floor per order, not a flat basis-point charge. Keep actual bid/ask, slippage, FX, settlement and corporate action cash flows separate.
+  https://www.binance.com/en/support/announcement/detail/6c580eb861774e5aaf99d1736c8f582e
+  https://www.binance.com/en/support/faq/detail/7ae9ef8636e74e8b9c3b625677b83310
+- For TradFi perpetuals use the venue's executed/mark/index price series separately. Outside underlying hours the index can be based on impact mid with smoothing; market orders can be rejected by price filters. Use per-contract funding/event timestamps, price/quantity filters, margin brackets, liquidity and trading statuses. Stress hedge-leg failure and never synthesize a hedge fill when the stock is closed.
+  https://www.binance.com/es/support/faq/detail/1b88e951ee42414396b0c3a86ba4be4f
+  https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/market-data
+- research_candidate.py accepts only a validated local expression JSON and produces target weights. research_replay.py supplies a historical diagnostic, not a Binance replay. The old 2017–2025 data is not a new holdout. Make fresh unseen post-cost drawdown <=20% an acceptance gate; it is not a promise. The first 38-stock/ETF dataset contains 36 individual stocks and two benchmark ETFs.
+- Model inventory confirmed GPT-6.2 Astra in the signed-in official Codex client. No provider/model turn was initiated. Do not use the old proxy alias as proof of Astra access. Real attempts are blocked until consent for formulas/aggregate training metrics and live, verified cancellation are in place. Do not send raw bars, per-name results, positions, account data, validation or holdout metrics.
+- For full Yahoo coverage obtain an authorized archive/feed; require point-in-time membership, delistings, corporate actions and coverage audits. Do not treat the 38-name file as all U.S. equities.
+  https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html

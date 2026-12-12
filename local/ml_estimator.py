@@ -55,7 +55,11 @@ class WorkbenchModel(Model):
         if kind=='mlp':module='ml_dnn'
         if entry['dependency']=='torch':
             import torch
-            torch.set_num_threads(4)
+            import os
+            torch.set_num_threads(int(os.environ.get('QLIB_WORKBENCH_THREADS','4')))
+            if os.environ.get('QLIB_WORKBENCH_DEVICE')=='cuda':
+                if not torch.cuda.is_available():raise RuntimeError('CUDA was requested but is not available to the worker')
+                options['GPU']=0
         self.estimator=getattr(import_module(module),entry['cls'])(**options)
         accepted=inspect.signature(self.estimator.fit).parameters
         if reweighter is not None and 'reweighter' in accepted:fit['reweighter']=reweighter

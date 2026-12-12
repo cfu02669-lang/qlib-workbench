@@ -16,6 +16,31 @@ from storage import atomic_json, read_object
 
 
 class JobManagerTest(unittest.TestCase):
+    def test_recovery_obeys_result_semantics(self):
+        for phase, stop, expected in [('attention', True, 'failed'), ('running', False, 'interrupted'),
+                                      ('stopped', False, 'success'), ('stopped', True, 'cancelled'),
+                                      (None, False, 'failed')]:
+            with self.subTest(phase=phase, stop=stop), tempfile.TemporaryDirectory() as temp:
+                d = Path(temp)
+                kind = 'binance_online' if phase else 'strategy_validation'
+                atomic_json(d/'job.json', dict(id='test', kind=kind, status='running'))
+                atomic_json(d/'result.json', dict(phase=phase) if phase else dict(mode='rd_study', execution_status='failed'))
+                if stop:
+                    atomic_json(d/'stop.json', {})
+                self.assertEqual(job_state(d)['status'], expected)
+                self.assertEqual(read_object(d/'job.json')['status'], expected)
+
+    def test_online_cancel_requests_safe_stop_without_killing_worker(self):
+        from job_manager import cancel_job
+        with tempfile.TemporaryDirectory() as temp:
+            folder=Path(temp)
+            atomic_json(folder/'job.json',{'id':'onlineunit','kind':'binance_online','status':'running'})
+            process=object()
+            with patch('job_manager.worker_process',return_value=process):
+                result=cancel_job(folder)
+            self.assertTrue(result['stop_requested']);self.assertEqual(result['status'],'running')
+            self.assertTrue((folder/'stop.json').exists())
+
     def test_interrupted_status_is_persisted_for_every_reader(self):
         with tempfile.TemporaryDirectory() as temp:
             directory=Path(temp)/'old';directory.mkdir()

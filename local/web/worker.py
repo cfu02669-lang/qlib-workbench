@@ -11,10 +11,65 @@ from job_manager import managed_worker
 def save(d,v):atomic_json(d/'result.json',v)
 
 def run(kind,d):
+    from experiment_tracker import ExperimentTracker
+    request = json.loads((d/'request.json').read_text(encoding='utf-8'))
+    tracker = ExperimentTracker()
+    candidates = request.get('hypothesis_family',request.get('run_ids'))
+    if kind=='strategy_validation' and request.get('mode')=='native_cost':
+        candidates=['fee_x1','fee_x2','fee_x3']
+    if kind=='strategy_validation' and request.get('mode')=='rd_study':
+        candidates=[row['id'] for row in request['candidates']]
+    if kind=='stress':candidates=['cost_x1','cost_x2','cost_x3']
+    if kind=='rolling':candidates=[f'year_shift_{i}' for i in range(int(request.get('windows',3)))]
+    with tracker.attempt(kind,request,run_id=d.name,candidate_ids=candidates):
+        for name in ('workflow.yaml','strategy.py'):
+            if (d/name).is_file():tracker.artifact(d.name,kind,'input',d/name)
+        _run(kind,d)
+        if (d/'result.json').is_file():
+            tracker.artifact(d.name,kind,'result',d/'result.json')
+            outcome=json.loads((d/'result.json').read_text(encoding='utf-8'))
+            if kind=='strategy_validation' and outcome.get('mode')=='rd_shadow':
+                tracker.artifact(d.name,kind,'net_returns',d/'net_returns.csv')
+                tracker.record(d.name,kind,'admission',state=outcome['admission_state'],
+                               checks=outcome['checks'])
+            if kind=='strategy_validation' and outcome.get('mode')=='rd_study':
+                for name in ('research_result.json','research_report.md','artifact_manifest.json'):
+                    tracker.artifact(d.name,kind,name,d/name)
+                if outcome.get('execution_status')=='failed':
+                    raise RuntimeError('RD research execution failed: '+', '.join(outcome.get('failed_steps',[])))
+            if outcome.get('summary'):
+                tracker.record(d.name,kind,'account',settings=outcome['summary'].get('settings'),
+                               run_id_ref=outcome.get('run_id'),timing=outcome['summary'].get('pit_signal_timing'))
+
+def _run(kind,d):
+    if kind=='research_review':
+        from research_review import execute
+        request=json.loads((d/'request.json').read_text(encoding='utf-8'))
+        save(d,execute(request,d))
+        return
+    if kind=="maintenance":
+        from workbench_maintenance import review_models
+        params=json.loads((d/'request.json').read_text(encoding='utf-8'))
+        save(d,review_models(params['stale_days']))
+        return
     import qlib
     from qlib.data import D
     import pandas as pd,numpy as np
     v=json.loads((d/'request.json').read_text(encoding='utf-8'))
+    if kind=='strategy_validation':
+        from strategy_validation import execute
+        save(d,execute(v,d));return
+    if kind=='binance_online':
+        from binance_online import execute
+        result=execute(v,d);save(d,result)
+        if result['phase']=='attention':raise ValueError(result.get('error') or '在线任务需要核对')
+        if (d/'stop.json').exists():
+            from job_manager import update_job
+            update_job(d,status='cancelled')
+        return
+    if kind=='binance_backtest':
+        from binance_futures_backtest import execute
+        save(d,execute(v,d));return
     if kind=='independent':
         sys.path.insert(0,str(ROOT))
         from run_dual_ma import execute
@@ -23,7 +78,7 @@ def run(kind,d):
         summary=execute(params,str(d/'strategy.py'),str(out))
         save(d,{'run_id':'local:'+out.name,'summary':summary});return
     if kind=='import':
-        from server import inside
+        from job_config import inside
         source=inside(v['source']);freq=v.get('freq','day');assert freq in ['day','1min','5min']
         name=v.get('name','imported');assert re.fullmatch('[A-Za-z0-9_-]{1,40}',name),'数据集名称请用英文数字'
         out=ROOT/'data'/name;assert not out.exists(),'目标已存在，请换名称，禁止覆盖数据'
@@ -62,7 +117,7 @@ def run(kind,d):
         module.DumpDataAll(data_path=str(stage),qlib_dir=str(out),freq=freq,max_workers=1,include_fields='open,high,low,close,volume,vwap,factor',date_field_name='date',symbol_field_name='symbol').dump()
         (out/'IMPORTING').unlink();save(d,{'dataset':str(out),'freq':freq,'rows':count,'stocks':len(list(stage.glob('*.csv'))),'invalid':missing,'adjustment':v['adjustment'],'note':'导入只生成all股票池；指数、时点成分与停牌规则需另行准备。5min用于数据查询，当前Alpha158模板仅支持日线。'});return
     if kind=='query':
-        from server import inside
+        from job_config import inside
         provider=inside(v['provider']);freq=v.get('freq','day');assert freq in ['day','1min','5min']
         fields=v.get('fields',['$close','$volume']);assert all(f in ['$open','$high','$low','$close','$volume','$vwap','$factor'] for f in fields)
         stocks=[s.strip().upper() for s in v['symbols'].split(',')];assert 1<=len(stocks)<=10 and all(re.fullmatch('[A-Z]{2}[0-9]{6}',s) for s in stocks),'最多查询10只股票，使用SZ000001格式'
@@ -99,7 +154,7 @@ def run(kind,d):
             for k in ['open_cost','close_cost','min_cost']:cost[k]*=multiplier
             plans.append((f'cost_x{multiplier}',c))
     if kind=='rolling':
-        from server import validate
+        from job_config import validate
         plans=[]
         assert 1<=int(v.get('windows',3))<=5,'窗口数量须为1到5'
         for offset in range(int(v.get('windows',3))):

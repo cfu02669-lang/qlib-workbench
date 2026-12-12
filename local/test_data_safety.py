@@ -11,7 +11,7 @@ from storage import atomic_json
 class DataSafetyTest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
-        self.patch=patch.object(safety,'ROOT',self.root);self.patch.start();safety._DEEP_VERIFIED.clear()
+        self.patch=patch.object(safety,'ROOT',self.root);self.patch.start()
         self.provider=self.root/'data/provider';self.ref=self.root/'data/reference';self.provider.mkdir(parents=True);self.ref.mkdir()
         self.tables={};self.files={}
         def table(name,data):
@@ -47,6 +47,17 @@ class DataSafetyTest(unittest.TestCase):
 
     def tearDown(self):
         self.patch.stop();self.temp.cleanup()
+
+    def test_zero_change_time_does_not_skip_second_deep_check(self):
+        path = self.ref/'cn_stock_real_bar1d.parquet'
+        with patch.object(safety, '_change_token', return_value=0):
+            safety.validate_safety_registry(self.provider, deep=True)
+            changed = bytearray(path.read_bytes())
+            changed[len(changed)//2] ^= 1
+            path.write_bytes(changed)
+            os.utime(path, ns=(path.stat().st_atime_ns, self.files[str(path)]['mtime_ns']))
+            with self.assertRaisesRegex(ValueError, 'SHA256'):
+                safety.validate_safety_registry(self.provider, deep=True)
 
     def test_same_size_restored_mtime_content_tamper_is_detected(self):
         path=self.ref/'cn_stock_real_bar1d.parquet';record=self.files[str(path)]

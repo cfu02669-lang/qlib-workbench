@@ -1,0 +1,11 @@
+# Robustness and venue replay gates — 2026-12-05
+
+- Synthetic Qlib diagnostic test verified overnight carry, simultaneous long/short PnL, no next-session rebalance, and explicit exit. This was not a Daru or native account reconciliation. Existing run artifacts contain targets and summary returns, not timestamped fills and cash. First freeze a real native Qlib ledger and compare timestamps, position/cash, costs, net PnL and drawdown before accepting any Daru output. Do not use single-asset/session force-close or invented high/low; use the synchronized portfolio ledger, then test delays, fees and stresses. Track all candidates including rejects. Acceptance remains max drawdown <=20% on genuine unseen or prospective data.
+- Recent public Binance 10-second route probe: both AAPLUSDT and QQQUSDT produced bookTicker, mark+index and aggregate trade events. The source/receipt delta was negative at the last observations (about 1.4–1.6 s in magnitude); keep the timestamps separate and calibrate venue/host clocks before interpreting latency or staleness. Polling freshness alone does not establish continuous coverage, direct-stock fills, or a complete execution simulation.
+- Preserve executable bid/ask+size, trades, mark, index and funding as distinct channels. Route depth and bookTicker via /public; trades and mark/index via /market. If reconstructing depth, resnapshot on missing sequence. Treat unsynchronized, stale, missing or disabled legs as not executable. Direct Stocks require independent evidence; never use bStocks or Yahoo closes as substitutes.
+- Candidate fixture: 2026-12-24 13:00 ET NYSE early close, followed by December 25 holiday. Verify the Binance product schedule separately before collecting; equity perps can use order-book EWMA outside the underlying session. This is a read-only market-data test, not an order or a strategy.
+
+Sources: https://github.com/DaruFinance/quant-research-framework#key-features
+https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Important-WebSocket-Change-Notice
+https://www.binance.com/en-IA/support/faq/detail/fe7dcdf24f1943d98b368f5f9f744398
+https://www.nyse.com/trade/hours-calendars

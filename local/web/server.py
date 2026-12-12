@@ -1,5 +1,5 @@
 """Local Qlib workbench. Bind to loopback only; all execution happens in isolated jobs."""
-import os,sys,json,uuid,threading,subprocess,datetime,copy,csv,io,math,re
+import os,sys,json,threading,datetime,copy,csv,io,math,re
 from pathlib import Path
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
@@ -9,128 +9,27 @@ WORKSPACE=ROOT.parents[1]
 WEB=ROOT/'web'; JOBS=ROOT/'jobs'; JOBS.mkdir(exist_ok=True)
 os.chdir(ROOT)
 import yaml
-from data_access import init_kwargs,source_status,validate_reference_range
+from data_access import source_status
 from subdatabases import databases
 from storage import atomic_json,atomic_text,read_object,note_issue,clear_issue,diagnostics,json_value
-from job_manager import submission_lock,recover_jobs,job_state,update_job,cancel_job
-LOCK=threading.Lock(); PROCESSES={}
+from job_manager import recover_jobs,job_state
+from runtime_identity import runtime_identity
+from job_config import inside, config, validate, build, resolve_run
+from workbench_api import Workbench, GUI_KINDS, describe
+LOCK=threading.Lock()
 
 def read(p): return read_object(p)
 def write(p,v): atomic_json(p,v)
-def inside(p,base=WORKSPACE):
-    p=Path(p);p=(ROOT/p).resolve() if not p.is_absolute() else p.resolve()
-    if not p.is_relative_to(base.resolve()): raise ValueError('路径必须位于工作区内')
-    return p
-def config():return yaml.safe_load((ROOT/'workflow.yaml').read_text(encoding='utf-8'))
-def validate(c):
-    if c.get('ml_model_id'):
-        from ml_registry import validate_model_config
-        validate_model_config(c)
-    elif c['task']['model']['class']!='LGBModel' or c['task']['dataset']['kwargs']['handler']['class']!='Alpha158':raise ValueError('未知机器学习配置')
-    seg=c['task']['dataset']['kwargs']['segments']; pairs=[]
-    for k in ['train','valid','test']:
-        a,b=map(datetime.date.fromisoformat,seg[k]);assert a<b,'日期起止顺序错误';pairs.append((a,b))
-    assert pairs[0][1]<pairs[1][0] and pairs[1][1]<pairs[2][0],'训练、验证、测试不得重叠'
-    p=inside(c['qlib_init']['provider_uri']); assert not (p/'IMPORTING').exists(),'数据集导入尚未完成'; assert (p/'calendars/day.txt').exists(),'请选择含day.txt的日线数据集；分钟数据不能运行此日线模板'
-    s=c['port_analysis_config']['strategy']['kwargs'];b=c['port_analysis_config']['backtest'];m=c['task']['model']['kwargs']
-    assert 1<=int(s['topk'])<=1000 and 0<=int(s['n_drop'])<=int(s['topk']),'持仓或换仓数量无效'
-    assert 0<float(b['account'])<=1e12,'资金范围无效'
-    if not c.get('ml_model_id'):assert 1<=int(m['num_boost_round'])<=2000 and 1<=int(m['num_threads'])<=16,'训练轮数或线程数超出限制'
-    for k in ['open_cost','close_cost']:assert 0<=float(b['exchange_kwargs'][k])<0.2,'费率须在0到0.2之间'
-    assert 0<=float(b['exchange_kwargs']['min_cost'])<=10000,'最低费用无效'
-    assert 0<float(b['exchange_kwargs']['limit_threshold'])<1,'涨跌停阈值无效'
-    assert b['exchange_kwargs']['deal_price'] in ['open','close','vwap'],'成交价格字段无效'
-    dates=(p/'calendars/day.txt').read_text().splitlines()
-    assert str(pairs[0][0])>=dates[0] and str(pairs[-1][1])<=dates[-1],'实验日期超出数据日历范围'
-    # Membership and benchmark admission applies to every requested segment.
-    ranges=c.get('ml_segments',seg)
-    for name,dates in ranges.items():
-        try:validate_reference_range(c['qlib_init']['provider_uri'],dates[1],c['market'],c['benchmark'],start=dates[0])
-        except ValueError as error:raise ValueError(name+'区间：'+str(error)) from error
-    holdout=c.get('ml_evaluation',{}).get('holdout')
-    if holdout:
-        try:validate_reference_range(c['qlib_init']['provider_uri'],holdout[1],c['market'],c['benchmark'],start=holdout[0])
-        except ValueError as error:raise ValueError('最终留出区间：'+str(error)) from error
-    return c
-
-def build(v):
-    if v.get('model_id'):
-        from ml_registry import build_config
-        return validate(build_config(config(),v))
-    c=config();h=c['task']['dataset']['kwargs']['handler']['kwargs']; seg=c['task']['dataset']['kwargs']['segments'];b=c['port_analysis_config']['backtest'];s=c['port_analysis_config']['strategy']['kwargs'];m=c['task']['model']['kwargs']
-    for k in ['provider_uri']: c['qlib_init'][k]=v.get(k,c['qlib_init'][k])
-    for k in ['market','benchmark']:c[k]=v.get(k,c[k])
-    h['instruments']=c['market'];b['benchmark']=c['benchmark']
-    for k in ['train','valid','test']:seg[k]=v.get(k,seg[k])
-    h.update(start_time=seg['train'][0],end_time=seg['test'][1],fit_start_time=seg['train'][0],fit_end_time=seg['train'][1])
-    b.update(start_time=seg['test'][0],end_time=seg['test'][1])
-    for k in ['topk','n_drop']:s[k]=int(v.get(k,s[k]))
-    b['account']=float(v.get('account',b['account']))
-    for k in ['open_cost','close_cost','min_cost','limit_threshold']:b['exchange_kwargs'][k]=float(v.get(k,b['exchange_kwargs'][k]))
-    b['exchange_kwargs']['deal_price']=v.get('deal_price',b['exchange_kwargs']['deal_price'])
-    for k in ['num_boost_round','num_threads','num_leaves','max_depth']:m[k]=int(v.get(k,m[k]))
-    m['learning_rate']=float(v.get('learning_rate',m['learning_rate']))
-    # Recreate aliases explicitly, including configs loaded without shared anchors.
-    c['task']['record'][-1]['kwargs']['config']=c['port_analysis_config']
-    c['qlib_init'].pop('feature_provider',None)
-    c['qlib_init'].update(init_kwargs(c['qlib_init']['provider_uri']))
-    return validate(c)
-
 def launch(kind,payload):
-    with LOCK,submission_lock(JOBS):
-        if kind=='independent':
-            from independent import normalize
-            payload=normalize(payload)
-        # Validate before creating persistent task metadata.
-        prepared=build(payload) if kind in ['check','backtest','stress','rolling'] else None
-        if kind in ('stress','rolling') and prepared.get('ml_evaluation',{}).get('stage')=='final_holdout':
-            raise ValueError('最终留出验收只运行一次；滚动和成本调试请使用开发阶段')
-        jid=uuid.uuid4().hex[:12];d=JOBS/jid;d.mkdir()
-        if kind=='independent':atomic_text(d/'strategy.py',payload['code'])
-        if prepared is not None:atomic_text(d/'workflow.yaml',yaml.safe_dump(prepared,allow_unicode=True,sort_keys=False))
-        write(d/'request.json',payload)
-        meta={'id':jid,'kind':kind,'database_id':payload.get('database_id'),'model_id':prepared.get('ml_model_id') if prepared else None,'status':'running',
-              'spawn_pending':True,'created':datetime.datetime.now().isoformat(timespec='seconds')}
-        write(d/'job.json',meta)
-        log=(d/'log.txt').open('wb');env=os.environ.copy()
-        env.update(PYTHONUTF8='1',PYTHONUNBUFFERED='1',MLFLOW_ALLOW_FILE_STORE='true',MLFLOW_DISABLE_AGENT_HINT='1')
-        try:
-            p=subprocess.Popen([sys.executable,str(WEB/'worker.py'),kind,str(d)],cwd=ROOT,env=env,
-                stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        except Exception as error:
-            log.close();update_job(d,status='failed',spawn_pending=False,error=str(error),exit_code=1)
-            raise
-        PROCESSES[jid]=p
-        import psutil
-        try:update_job(d,pid=p.pid,process_created=psutil.Process(p.pid).create_time(),spawn_pending=False)
-        except psutil.NoSuchProcess:pass  # The worker may already have published its result.
-        def finish():
-            code=p.wait();log.close()
-            with LOCK:
-                try:
-                    update_job(d,status='success' if code==0 else 'failed',exit_code=code,spawn_pending=False)
-                finally:PROCESSES.pop(jid,None)
-        threading.Thread(target=finish,daemon=True).start()
-        return read(d/'job.json')
+    with LOCK:
+        return Workbench(JOBS).submit(kind,payload,_gui=True)
 
 
 def jobs():
     return sorted([job_state(f.parent) for f in JOBS.glob('*/job.json')],
                   key=lambda m:m.get('created',''),reverse=True)
 
-def runpath(rid):
-    if rid.startswith('local:'):
-        name=rid.removeprefix('local:')
-        if not re.fullmatch(r'dual_ma_[0-9]{8}_[0-9]{6}_[0-9]{6}',name):raise ValueError('无效本地回测ID')
-        base=(ROOT/'results').resolve()
-        candidates=[base/name]+[base/db/name for db in ('legacy_three','bigquant','historical')]
-        matches=[p for p in candidates if (p/'summary.json').is_file() and (p/'report.csv').is_file()]
-        if len(matches)!=1:raise ValueError('本地回测不存在、尚未完成或ID冲突')
-        return matches[0]
-    if not rid.isalnum():raise ValueError('无效实验ID')
-    found=list((ROOT/'mlruns').glob('*/'+rid+'/meta.yaml'))
-    if not found:raise ValueError('实验不存在')
-    return found[0].parent
+def runpath(rid): return resolve_run(rid,ROOT)
 
 def runs():
     out=[]
@@ -189,7 +88,46 @@ class Handler(BaseHTTPRequestHandler):
         try:
             assert self.valid_host(),"无效Host"
             u=urlparse(self.path);q=parse_qs(u.query);path=u.path
-            if path=='/api/state':return self.respond({'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8')+'\n\n'+(ROOT/'机器学习模型使用说明.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'ml_models':__import__('ml_registry').catalog(),'ml_configs':__import__('ml_registry').profiles(config()),'data_safety':__import__('data_access').bigquant_safety_status(next((d['provider'] for d in databases() if d['id']=='bigquant'),None)),'warnings':diagnostics()})
+            if path=='/api/state':return self.respond({'runtime':runtime_identity(),'config':config(),'jobs':jobs(),'runs':runs(),'guide':(ROOT/'使用说明.md').read_text(encoding='utf-8')+'\n\n'+(WEB/'README.md').read_text(encoding='utf-8')+'\n\n'+(ROOT/'机器学习模型使用说明.md').read_text(encoding='utf-8')+'\n\n'+(ROOT/'币安连接使用说明.md').read_text(encoding='utf-8'),'workspace':str(WORKSPACE),'databases':databases(),'data_source':source_status(config()['qlib_init']['provider_uri']),'ml_models':__import__('ml_registry').catalog(),'ml_configs':__import__('ml_registry').profiles(config()),'data_safety':__import__('data_access').bigquant_safety_status(next((d['provider'] for d in databases() if d['id']=='bigquant'),None)),'warnings':diagnostics()})
+            if path=='/api/strategy-validation-export':
+                ident=q.get('id',[''])[0];name=q.get('name',[''])[0]
+                files={'result.json','net_returns.csv','ohlc.csv','trades.csv','wfo_curves.npz','bar_permutation/manifest.json',
+                       'trades.csv.opt_surface.csv','trades.csv.opt_surface.parquet','baseline_reconciliation.json'}
+                native=re.fullmatch(r'fee_x[123]/(?:report\.csv|summary\.json)',name)
+                if not re.fullmatch(r'[0-9a-f]{12}',ident) or (name not in files and not native):
+                    raise ValueError('无效验证导出参数')
+                folder=JOBS/ident
+                if job_state(folder).get('kind')!='strategy_validation' or not (folder/'result.json').is_file():
+                    raise ValueError('策略验证尚未完成')
+                return self.respond((folder/name).read_bytes(),content='application/octet-stream')
+            if path=='/api/binance-backtest-export':
+                ident=q.get('id',[''])[0];name=q.get('name',[''])[0]
+                if not ident.isalnum() or name not in ('report.csv','trades.csv','funding.csv','signals.csv','daily.csv','summary.json','strategy.py'):
+                    raise ValueError('无效合约回测导出参数')
+                folder=ROOT/'results/binance_usdm'/ident
+                if not (folder/'summary.json').is_file():raise ValueError('合约回测尚未完成')
+                return self.respond((folder/name).read_bytes(),content='application/json; charset=utf-8' if name.endswith('.json') else 'text/plain; charset=utf-8' if name.endswith('.py') else 'text/csv; charset=utf-8')
+            if path=='/api/task-schema':
+                return self.respond(describe(q.get('kind',[''])[0]))
+            if path=='/api/research-artifact':
+                name=q.get('name',[''])[0]
+                if name not in {'factor_rank_ic.csv','walk_forward_ic.csv','risk_weights.csv'}:
+                    raise ValueError('无效研究工件名称')
+                service=Workbench(JOBS)
+                record=service.receipt(q.get('id',[''])[0])
+                if record['job']['kind']!='research_review' or record['job']['status']!='success' or name not in (record['result'] or {}).get('artifacts',[]):
+                    raise ValueError('研究工件不可下载')
+                folder=Path(record['directory'])
+                artifact=(folder/name).resolve()
+                if artifact.parent!=folder:raise ValueError('无效研究工件路径')
+                return self.respond(artifact.read_bytes(),content='text/csv; charset=utf-8')
+            if path=='/api/job-receipt':
+                return self.respond(Workbench(JOBS).receipt(q.get('id',[''])[0],events=True))
+            if path=='/api/experiment-events':
+                ident=q.get('id',[''])[0]
+                if not re.fullmatch(r'[0-9a-f]{12}',ident):raise ValueError('无效任务ID')
+                from experiment_tracker import ExperimentTracker
+                return self.respond({'run_id':ident,'events':ExperimentTracker().events(ident)})
             if path=='/api/strategy-library':
                 from independent import strategies
                 return self.respond(strategies())
@@ -241,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
                         rows.append(row)
                         if i>=19:break
                 return self.respond({'columns':reader.fieldnames,'rows':rows})
-            if path in ['/chart_interaction.js','/chart_workbench.js','/ml.js']:
+            if path in ['/chart_interaction.js','/chart_workbench.js','/ml.js','/binance.js','/binance_backtest.js','/binance_online.js','/binance_strategy.js','/strategy_validation.js','/research_review.js']:
                 return self.respond((WEB/path.lstrip('/')).read_bytes(),content='text/javascript; charset=utf-8')
             if path in ['/','/app.js','/style.css','/independent.js','/ptrade.css']:
                 name={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/independent.js':'independent.js','/ptrade.css':'ptrade.css'}[path];mime={'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8','/independent.js':'text/javascript; charset=utf-8','/ptrade.css':'text/css; charset=utf-8'}[path];return self.respond((WEB/name).read_bytes(),content=mime)
@@ -254,8 +192,25 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('需要JSON请求')
             size=int(self.headers.get('Content-Length',0));assert size<=200000
             v=json.loads(self.rfile.read(size));path=urlparse(self.path).path
+            if path.startswith('/api/binance/'):
+                if path=='/api/binance/strategy-templates':
+                    from binance_strategy import templates
+                    return self.respond(templates())
+                if path=='/api/binance/snapshots':
+                    from binance_history import snapshots
+                    return self.respond(snapshots())
+                if path=='/api/binance/online':
+                    from binance_online import sessions
+                    return self.respond(sessions(v))
+                if path=='/api/binance/backtests':
+                    from binance_futures_backtest import results
+                    return self.respond(results(v))
+                from binance_gateway import dispatch
+                return self.respond(dispatch(path.removeprefix('/api/binance/'),v))
+            if path=='/api/research-preflight':
+                return self.respond(Workbench(JOBS).preflight('research_review',v))
             if path=='/api/job':
-                assert v['kind'] in ['check','query','backtest','import','stress','rolling','independent'];return self.respond(launch(v['kind'],v.get('params',{})))
+                assert v['kind'] in GUI_KINDS;return self.respond(launch(v['kind'],v.get('params',{})))
             if path=='/api/strategy-save':
                 from independent import save_strategy
                 with LOCK:return self.respond(save_strategy(v))
@@ -273,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/cancel':
                 jid=str(v['id'])
                 if not jid.isalnum():raise ValueError('任务ID无效')
-                with LOCK:cancel_job(JOBS/jid)
+                with LOCK:Workbench(JOBS).cancel(jid)
                 return self.respond({'ok':True})
             if path=='/api/paper':
                 with LOCK:
@@ -293,6 +248,12 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=8765);args=parser.parse_args()
+    from packaging.version import Version
+    identity = runtime_identity()
+    if not identity['isolated'] or Version(identity['mlflow']) < Version('3.18.1'):
+        raise SystemExit('Use the isolated environment created by local/install.py with MLflow >= 3.18.1')
+    if not identity['checkout_runtime']:
+        raise SystemExit('Run local/install.py or use the project virtual environment before starting the workbench')
     print(f'Qlib Workbench: http://127.0.0.1:{args.port}',flush=True)
     recover_jobs(JOBS)
     ThreadingHTTPServer(('127.0.0.1',args.port),Handler).serve_forever()
