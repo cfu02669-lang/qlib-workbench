@@ -3,7 +3,6 @@ from pathlib import Path
 from copy import deepcopy
 import os
 import hashlib
-from importlib.metadata import version
 os.environ.setdefault('MLFLOW_ALLOW_FILE_STORE','true')
 import qlib
 from qlib.utils import init_instance_by_config, flatten_dict
@@ -22,11 +21,18 @@ def dataset_contract(value):
     return result
 
 def run_workflow(config,directory,label='base',uri=None,prepared_dataset=None):
+    from experiment_tracker import ExperimentTracker
+    tracker=ExperimentTracker(); parent=Path(directory).name
+    with tracker.attempt('ml',config,parent=parent,candidate_ids=[label]) as attempt:
+        return _run_workflow(config,directory,label,uri,prepared_dataset,tracker,attempt)
+
+def _run_workflow(config,directory,label,uri,prepared_dataset,tracker,attempt):
     cfg=deepcopy(config);directory=Path(directory)
     import datetime
     phase={}
     def progress(stage,title,detail=''):
         state={'stage':stage,'title':title,'detail':detail,'label':label,'updated_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        if phase.get('stage') != stage:tracker.record(attempt,'ml',stage,label=label)
         phase.update(stage=stage,title=title)
         atomic_json(directory/'progress.json',state)
         print(f'[{title}] {detail}',flush=True)
@@ -87,17 +93,23 @@ def run_workflow(config,directory,label='base',uri=None,prepared_dataset=None):
         info={'model_id':key,'model_name':MODELS[key]['name'],'feature_set':feature_set(cfg),'sequence_length':sequence_length(cfg),'shared_dataset_sha256':cfg.get('ml_shared_dataset_sha256'),
               'segments':cfg['task']['dataset']['kwargs']['segments'],'requested_segments':cfg['ml_segments'],
               'provider':cfg['qlib_init']['provider_uri'],'parameters':cfg['ml_parameters'],
-              'evaluation':evaluation,'research_admission':admission,'execution_policy':execution_policy}
+              'evaluation':evaluation,'research_admission':admission,'execution_policy':execution_policy,
+              'compute_device':cfg.get('ml_compute_device','cpu')}
         from data_access import source_status
         source=source_status(cfg['qlib_init']['provider_uri'])
         info['data_catalog_id']=source.get('catalog_id');info['data_quality_version']=source.get('quality_version')
-        info['runtime_versions']={name:version(name) for name in ('pyqlib','lightgbm','xgboost','catboost','torch')}
+        from experiment_tracker import package_version
+        info['runtime_versions']={name:package_version(name) for name in ('pyqlib','lightgbm','xgboost','catboost','torch')}
         code_root=Path(__file__).resolve().parent
         info['code_sha256']={name:hashlib.sha256((code_root/name).read_bytes()).hexdigest()
             for name in ('ml_registry.py','ml_estimator.py','ml_runner.py','ml_sequence.py','ml_dnn.py','ml_pytorch_gats.py','ml_pytorch_hist.py','ml_catboost_model.py','ml_governance.py','safe_execution.py','ml_relations.py','daily_source.py','data_safety.py')}
         if key=='hist':info['relation_snapshot']=files['manifest']
         path=directory/('model_info_'+label+'.json');atomic_json(path,info)
         recorder.log_artifact(str(path),'workbench')
+        tracker.artifact(attempt,'ml','data_feature_model_account_contract',path)
+        tracker.record(attempt,'ml','contract',data_catalog_id=info['data_catalog_id'],
+                       feature_set=info['feature_set'], model_id=key, execution_policy=execution_policy,
+                       account=cfg['port_analysis_config']['backtest']['account'])
         progress('training','训练模型',MODELS[key]['name']+' / '+feature_set(cfg))
         model.fit(dataset)
         progress('prediction','生成预测与评价',MODELS[key]['name'])
@@ -114,9 +126,25 @@ def run_workflow(config,directory,label='base',uri=None,prepared_dataset=None):
             atomic_json(diagnostic_path,diagnostics);recorder.log_artifact(str(diagnostic_path),'workbench')
         R.save_objects(**{'params.pkl':model,'task':cfg['task']})
         SignalRecord(model,dataset,recorder).generate()
+        from research_protocol import tie_sensitivity
+        predictions=recorder.load_object('pred.pkl').iloc[:,0].dropna()
+        topk=cfg['port_analysis_config']['strategy']['kwargs']['topk']
+        tied_days=[]; eligible=0
+        for day,scores in predictions.groupby(level='datetime',sort=True):
+            if len(scores)<topk:continue
+            eligible+=1
+            values=scores.nlargest(topk,keep='all')
+            if len(values)>topk:
+                tied_days.append({'date':day,**tie_sensitivity(scores.droplevel('datetime'),topk)})
+        ties=directory/('tie_sensitivity_'+label+'.json')
+        atomic_json(ties,{'eligible_days':eligible,'tied_cutoff_days':len(tied_days),'days':tied_days})
+        recorder.log_artifact(str(ties),'workbench')
+        tracker.artifact(attempt,'ml','tie_sensitivity',ties)
         SigAnaRecord(recorder=recorder,ana_long_short=False,ann_scaler=252).generate()
         progress('portfolio','执行组合回测','计算交易费用、净值和风险指标')
         PortAnaRecord(recorder=recorder,config=cfg['port_analysis_config']).generate()
+        for role,name in (('model','params.pkl'),('prediction','pred.pkl'),('account','portfolio_analysis/report_normal_1day.pkl')):
+            tracker.artifact(attempt,'ml',role,recorder.download_artifact(name))
         progress('saving','保存模型与结果')
         dataset.config(dump_all=False,recursive=True)
         R.save_objects(dataset=dataset)

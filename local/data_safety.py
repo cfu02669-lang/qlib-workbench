@@ -14,7 +14,6 @@ from filelock import FileLock
 from storage import atomic_json
 
 ROOT=Path(__file__).resolve().parent
-_DEEP_VERIFIED=set()
 POLICY_VERSION='bigquant-research-safety-v1'
 ALIASES=[
  {'old':'SZ000022','canonical':'SZ001872','effective':'2018-12-26','evidence':'https://static.cninfo.com.cn/finalpage/2018-12-26/1205690369.PDF'},
@@ -58,7 +57,7 @@ def verify_file(record):
     if stat.st_size!=record['size'] or stat.st_mtime_ns!=record['mtime_ns']:
         raise ValueError('数据安全校验失败，文件已变动：'+path.name)
     token=_change_token(path,stat)
-    digest=_sha(path) if token is None else _checked_digest(str(path),stat.st_size,stat.st_mtime_ns,token)
+    digest=_sha(path) if not token else _checked_digest(str(path),stat.st_size,stat.st_mtime_ns,token)
     if digest!=record['sha256']:raise ValueError('数据安全SHA256不一致：'+path.name)
 
 
@@ -109,10 +108,8 @@ def validate_safety_registry(provider,deep=False):
             verify_file(record)
     catalog=Path(source['bigquant_reference']['root'])/source['bigquant_reference']['manifest']
     verify_file(records[str(catalog.resolve())])
-    key=(registry['source_release'],registry['_directory'],_sha(Path(registry['_directory'])/'registry.json'))
-    if deep and key not in _DEEP_VERIFIED:
+    if deep:
         for record in records.values():verify_file(record)
-        _DEEP_VERIFIED.add(key)
     return {'status':'verified_immutable_research_snapshot','policy_version':POLICY_VERSION,
             'source_release':registry['source_release'],'canonical_price_policy':registry['canonical_price_policy'],
             'quarantined_adjusted_rows':registry['quarantine']['rows'],'source_gap_status':registry.get('source_gap_status',{}),'formal_pit_certified':False,

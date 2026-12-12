@@ -153,7 +153,7 @@ def compose(cfg):
     from ml_governance import normalize_evaluation
     normalize_evaluation(cfg)
     from data_access import init_kwargs
-    cfg['qlib_init'].pop('feature_provider',None);cfg['qlib_init'].update(init_kwargs(cfg['qlib_init']['provider_uri']))
+    cfg['qlib_init'].pop('feature_provider',None);cfg['qlib_init'].update(init_kwargs(cfg['qlib_init']['provider_uri'], deep_verify=False))
     return cfg
 
 

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "resources": {
+    "max_inflight": 2,
+    "cpu_threads": 1,
+    "min_available_ram_mb": 256
+  },
+  "tasks": [
+    {
+      "id": "quotes_a",
+      "kind": "query",
+      "params": {
+        "database_id": "legacy_three",
+        "symbols": "SH600000",
+        "fields": ["$close"],
+        "start": "2020-01-01",
+        "end": "2020-01-15"
+      }
+    },
+    {
+      "id": "quotes_b",
+      "kind": "query",
+      "params": {
+        "database_id": "legacy_three",
+        "symbols": "SH600036",
+        "fields": ["$close"],
+        "start": "2020-01-01",
+        "end": "2020-01-15"
+      }
+    },
+    {
+      "id": "model_inventory",
+      "kind": "maintenance",
+      "after": ["quotes_a", "quotes_b"],
+      "params": {"stale_days": 90}
+    }
+  ]
+}

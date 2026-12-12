@@ -55,11 +55,11 @@ def normalize_evaluation(config):
     return config['ml_evaluation']
 
 
-def validate_feature_contract(config,check_expressions=False):
+def validate_feature_contract(config,check_expressions=False, *, deep_verify=False):
     from ml_registry import MODELS,validate_model_config
     validate_model_config(config)
     from data_access import init_kwargs
-    expected_init=init_kwargs(config['qlib_init']['provider_uri'])
+    expected_init=init_kwargs(config['qlib_init']['provider_uri'], deep_verify=deep_verify)
     if config['qlib_init']!=expected_init:raise ValueError('禁止替换受控行情/表达式提供器或初始化选项')
     if expected_init.get('feature_provider') not in (None,{'class':'DailyFeatureProvider','module_path':'daily_source'}):
         raise ValueError('机器学习仅准入原生日线或受控DailyFeatureProvider行情')
@@ -94,7 +94,7 @@ def validate_feature_contract(config,check_expressions=False):
 
 
 def validate_workflow(config):
-    normalize_evaluation(config);contract=validate_feature_contract(config)
+    normalize_evaluation(config);contract=validate_feature_contract(config, deep_verify=True)
     from data_access import validate_reference_segments,source_status
     from data_safety import research_contract
     segments=deepcopy(config.get('ml_segments',config['task']['dataset']['kwargs']['segments']))
@@ -160,6 +160,10 @@ def _historic_exposures(root,directory):
                     except (ValueError,SyntaxError):raise ValueError('旧实验日期无法解析，不能认证验收期：'+str(file)) from None
                     append(value,file,key)
     return found
+
+
+def known_exposures(directory, root=ROOT):
+    return _historic_exposures(root, directory)
 
 
 def claim_evaluation(config,directory,label='base',ledger=None,history_root=None):

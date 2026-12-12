@@ -1,0 +1,388 @@
+--- a/backtester/__init__.py
++++ b/backtester/__init__.py
+@@ -130,6 +130,7 @@
+ FEE_SHOCK              = False          # Multiply fees for stress testing.
+ SLIPPAGE_SHOCK         = False          # True to apply slippage shock (5x slippage)
+ NEWS_CANDLES_INJECTION = False          # Inject synthetic high-volatility candles.
++NEWS_SEED = None
+ ENTRY_DRIFT            = False          # Shift entries one candle forward.
+ INDICATOR_VARIANCE     = False          # Perturb selected lookback by +/- 1.
+ 
+@@ -326,6 +327,7 @@
+     fee_shock: bool = False
+     slippage_shock: bool = False
+     news_candles_injection: bool = False
++    news_seed: Optional[int] = None
+     entry_drift: bool = False
+     indicator_variance: bool = False
+ 
+@@ -398,6 +400,7 @@
+         'fee_shock': 'FEE_SHOCK',
+         'slippage_shock': 'SLIPPAGE_SHOCK',
+         'news_candles_injection': 'NEWS_CANDLES_INJECTION',
++        'news_seed': 'NEWS_SEED',
+         'entry_drift': 'ENTRY_DRIFT',
+         'indicator_variance': 'INDICATOR_VARIANCE',
+         'use_wfo': 'USE_WFO',
+@@ -464,6 +467,8 @@
+         for fname, mname in self._MODULE_NAME_MAP.items():
+             prev[mname] = g.get(mname)
+             g[mname] = getattr(self, fname)
++        prev['ORIGINAL_OOS'] = g['ORIGINAL_OOS']
++        g['ORIGINAL_OOS'] = self.oos_candles // 2 if self.use_oos2 else self.oos_candles
+         # Recompute derived dd_constraint exactly as the import-time block does
+         prev['dd_constraint'] = g.get('dd_constraint')
+         if self.drawdown_constraint is None:
+@@ -1970,6 +1975,15 @@
+     # so we can mutate without `global`. See _runtime_state docstring.
+     eval_cache = {}
+     trial_observation_sharpes = {}
++    trial_equity = {}
++    if OVERFIT_REPORT:
++        _runtime_state.pop('_last_trial_sharpes', None)
++        _runtime_state.pop('_overfit_equity_matrix', None)
++
++    def record_trials():
++        if trial_equity:
++            _runtime_state['_last_trial_sharpes'] = list(trial_observation_sharpes.values())
++            _runtime_state['_overfit_equity_matrix'] = np.column_stack(list(trial_equity.values()))
+ 
+     # Helper to evaluate a single lookback
+     def _evaluate(lb):
+@@ -1984,7 +1998,7 @@
+ 
+         # 2) Backtest (with or without RRR optimisation)
+         if not OPTIMIZE_RRR:
+-            _, met, _, trial_returns, _ = backtest(dfi, sig)
++            trial_trades, met, _, trial_returns, _ = backtest(dfi, sig)
+         else:
+             # --- quick probe at fixed 5 R ---
+             old_tp, old_tp_flag = TP_PERCENTAGE, USE_TP
+@@ -2031,12 +2045,20 @@
+             # re-run with optimal TP
+             globals()['TP_PERCENTAGE'] = best_rrr * SL_PERCENTAGE
+             _runtime_state['last_unfiltered_raw'] = raw.copy()
+-            _, met, _, trial_returns, _ = backtest(dfi, sig)
++            trial_trades, met, _, trial_returns, _ = backtest(dfi, sig)
+             met['RRR'] = best_rrr
+ 
+             # restore TP settings
+             globals()['TP_PERCENTAGE'] = old_tp
+             globals()['USE_TP']        = old_tp_flag
++
++        if OVERFIT_REPORT:
++            from backtester.dsr import sharpe_per_observation
++            trial_observation_sharpes[lb] = sharpe_per_observation(trial_returns)
++            per_bar = np.zeros(len(df), dtype=float)
++            exits = np.asarray([trade[2] for trade in trial_trades], dtype=int)
++            np.add.at(per_bar, exits, trial_returns)
++            trial_equity[lb] = np.cumsum(per_bar)
+ 
+         # 3) filter by minimum trades
+         if met['Trades'] < min_trades:
+@@ -2051,9 +2073,6 @@
+         # 5) Compute value to optimize (flip for MaxDrawdown)
+         val = -met[metric] if metric == 'MaxDrawdown' else met[metric]
+         eval_cache[lb] = (val, lb, met)
+-        if OVERFIT_REPORT:
+-            from backtester.dsr import sharpe_per_observation
+-            trial_observation_sharpes[lb] = sharpe_per_observation(trial_returns)
+         return eval_cache[lb]
+ 
+     # Build list of all lookbacks and coarse subset
+@@ -2065,6 +2084,7 @@
+ 
+ 
+     if not coarse_results:
++        record_trials()
+         print(f"No lookback meets drawdown  {DRAWDOWN_CONSTRAINT}, using raw LB {DEFAULT_LB}")
+         dfi = compute_indicators(df, DEFAULT_LB)
+         raw = create_raw_signals(dfi, DEFAULT_LB)
+@@ -2123,7 +2143,7 @@
+         # The optimiser metric may be a trade t-statistic or annualised
+         # bar Sharpe. Diagnostics always use mean/std of each trial's own
+         # trade returns, matching the chosen pooled OOS observations.
+-        _runtime_state['_last_trial_sharpes'] = list(trial_observation_sharpes.values())
++        record_trials()
+ 
+     return selected[1], selected[2]
+ 
+@@ -2820,6 +2840,7 @@
+         return {
+             'met_is':          met_is_reg,
+             'met_oos_reg':     met_oos_reg,
++            'oos_returns':     rets_oos_reg,
+             'eq_is':           eq_is_reg,
+             'met_is_opt':      None,
+             'eq_is_reg':       eq_is_reg,
+@@ -2965,6 +2986,7 @@
+             'eq_is_opt':      eq_is_opt,
+             'met_oos_opt':    met_oos_opt,
+             'eq_oos_opt':     eq_oos_opt,
++            'oos_returns':    rets_oos_opt,
+             'eq_baseline':    eq_baseline,
+             'best_lb':        best_lb,
+             'best_rrr':       best_rrr,
+@@ -3003,6 +3025,8 @@
+         'met_is'     : met_is_raw,
+         'eq_is'      : eq_is_raw,
+         'met_is_opt' : None,
++        'met_oos_raw': met_oos_raw,
++        'oos_returns': rets_oos_raw,
+         'eq_baseline': eq_baseline,
+         'split1':       split1,
+         'split2':       split2
+@@ -3425,7 +3449,7 @@
+     gets oversized wicks (25 average true range of the previous 100 bars).
+     Open/Close stay unchanged; only High/Low are stretched.
+     """
+-    rng = random.Random(seed)
++    rng = random.Random(NEWS_SEED if seed is None else seed)
+     i = 0
+     n = len(df)
+     while i < n:
+@@ -3554,7 +3578,7 @@
+         slip_mult=1,
+         inject_news=False,
+         drift=False,
+-        variance=False):
++        variance=False, *, oos1_only=False):
+     """Layer *all* enabled robustness tweaks in one pass.
+ 
+     Parameters
+@@ -3581,6 +3605,8 @@
+     N      = len(df_work)
+     is_df  = df_work.iloc[N - BACKTEST_CANDLES - OOS_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
+     oos_df = df_work.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
++    if oos1_only:
++        oos_df = oos_df.iloc[:ORIGINAL_OOS]
+ 
+     # 2) fee / slippage shock ---------------------------------------------
+     fee_old, slip_old = FEE_PCT, SLIPPAGE_PCT
+@@ -3705,13 +3731,6 @@
+         if fee_mult == 1 and slip_mult == 1 and not news_on and not drift_on and not var_on:
+             return None
+ 
+-        # if we've doubled OOS_CANDLES, shrink it back so robustness only hits OOS1
+-        if USE_OOS2:
+-            old_oos = OOS_CANDLES
+-            globals()['OOS_CANDLES'] = ORIGINAL_OOS
+-        else:
+-            old_oos = None
+-
+         parts = []
+         if fee_mult > 1: parts.append('Fee')
+         if slip_mult>1:  parts.append('Slippage')
+@@ -3726,12 +3745,9 @@
+             fee_mult, slip_mult,
+             inject_news=news_on,
+             drift=drift_on,
+-            variance=var_on
++            variance=var_on,
++            oos1_only=USE_OOS2,
+         )
+-
+-        # restore full OOS window for plotting & WFO
+-        if old_oos is not None:
+-            globals()['OOS_CANDLES'] = old_oos
+ 
+         prettyprint(f"{label} IS",  res['met_is_rb'])
+         prettyprint(f"{label} OOS1", res['met_oos_rb'])
+@@ -3775,7 +3791,7 @@
+ 
+ 
+ # 12. MAIN
+-def main(config: Optional[Config] = None):
++def main(config: Optional[Config] = None, *, collect_report: bool = False):
+     """
+     Top-level entry point. Runs the full backtest pipeline:
+     classic single run -> robustness -> walk-forward -> plot.
+@@ -3788,10 +3804,10 @@
+     globals, the legacy `bt.X = Y` API works exactly as before.
+     """
+     with _ledger_run(config):
+-        return _main_impl()
+-
+-
+-def _main_impl():
++        return _main_impl(collect_report=collect_report)
++
++
++def _main_impl(*, collect_report=False):
+     # Explicit early check so users running `python -m backtester` get a
+     # clear error before any heavy imports / numba JIT warm-up happens.
+     if not os.path.exists(CSV_FILE):
+@@ -3816,6 +3832,7 @@
+     # instead of stale-N.
+     if OVERFIT_REPORT:
+         _runtime_state.pop('_last_trial_sharpes', None)
++        _runtime_state.pop('_overfit_equity_matrix', None)
+ 
+     # 1) baseline run
+     base = classic_single_run(df)
+@@ -3824,6 +3841,7 @@
+     # overwrite the side-channel. Canonical "strategies tried" set.
+     _overfit_trials = list(_runtime_state.get('_last_trial_sharpes', [])) \
+         if OVERFIT_REPORT else []
++    trial_equity_matrix = _runtime_state.get('_overfit_equity_matrix') if OVERFIT_REPORT else None
+     signals_cache['df'] = df.copy()
+ 
+     # 1.a) print baseline metrics
+@@ -3854,9 +3872,11 @@
+     rb = run_robustness_tests()
+ 
+     # 3) plotting
++    wfo = None
+     if USE_WFO:
+         print(" Running Walk-Forward Windows ")
+-        oos_rets, eq_wfo, rb_eq_wfo, split_wfo_is = walk_forward(df, base['met_is'], base['eq_is'])
++        wfo = walk_forward(df, base['met_is'], base['eq_is'])
++        oos_rets, eq_wfo, rb_eq_wfo, split_wfo_is = wfo
+         # opt-in overfitting diagnostics. Additive lines only; none
+         # carry the LINE_RE metric body, so parity harnesses are unaffected.
+         # trial count = distinct baseline strategies (NOT windows*combos). The
+@@ -3868,7 +3888,7 @@
+                 trial_sharpes=_overfit_trials,
+                 oos_returns=oos_rets,
+                 sharpe_mode=SHARPE_MODE,
+-                equity_matrix=_runtime_state.get('_overfit_equity_matrix'),
++                equity_matrix=trial_equity_matrix,
+             )
+         # Plot baseline and WFO + robustness
+         if PRINT_EQUITY_CURVE:
+@@ -3933,6 +3953,13 @@
+             plt.tight_layout()
+             plt.show()
+ 
++    if collect_report:
++        return {
++            'baseline': base, 'robustness': rb, 'wfo': wfo,
++            'oos_returns': base['oos_returns'], 'trial_sharpes': _overfit_trials,
++            'equity_matrix': trial_equity_matrix,
++        }
++
+ 
+ if __name__ == '__main__':
+     main()
+--- a/backtester/bootstrap.py
++++ b/backtester/bootstrap.py
+@@ -85,11 +85,8 @@
+     T = len(r)
+     if T < 2:
+         raise ValueError(f"need at least 2 returns, got {T}")
+-    if mean_block <= 0:
+-        raise ValueError(f"mean_block must be positive, got {mean_block}")
+-    if mean_block >= T:
+-        # collapses to iid bootstrap of the whole series; fine.
+-        pass
++    if not np.isfinite(mean_block) or mean_block < 1:
++        raise ValueError(f"mean_block must be finite and at least one, got {mean_block}")
+ 
+     rng = np.random.default_rng(seed)
+     out = np.empty((n_resamples, T), dtype=float)
+@@ -111,11 +108,12 @@
+                     break
+             if filled >= T:
+                 break
+-        # In case the budget was exhausted (rare with 4x oversize), fill
+-        # with iid samples for the remainder.
++        # Continue the same geometric-block process if the initial draw is exhausted.
+         while filled < T:
+-            idx_list.append(int(rng.integers(0, T)))
+-            filled += 1
++            start = int(rng.integers(0, T))
++            length = min(T - filled, int(_draw_block_lengths(1, mean_block, rng)[0]))
++            idx_list.extend((start + j) % T for j in range(length))
++            filled += length
+         out[k] = r[idx_list[:T]]
+     return out
+ 
+--- a/backtester/panel/loader.py
++++ b/backtester/panel/loader.py
+@@ -12,7 +12,8 @@
+ - Inner-join across all assets; the resulting time grid must be
+   **uniformly spaced** (no gaps). The expected interval is inferred
+   from the most-common delta in the intersection; any deviation
+-  raises ``PanelGapError`` naming the first offending timestamp.
++  raises ``PanelGapError`` naming the first offending timestamp. An explicit
++  exchange calendar can be used instead for market sessions.
+ - Asset symbols are taken from the input dict's keys; ordering is
+   preserved.
+ 
+@@ -118,7 +119,7 @@
+     return counter.most_common(1)[0][0]
+ 
+ 
+-def load_panel(paths: Mapping[str, Path]) -> PanelData:
++def load_panel(paths: Mapping[str, Path], *, expected_times=None) -> PanelData:
+     """Load N CSVs into a single time × asset × field xarray.Dataset.
+ 
+     Parameters
+@@ -126,6 +127,9 @@
+     paths : Mapping[str, Path]
+         ``{asset_symbol: csv_path}``. Order preserved in the Dataset's
+         ``asset`` coordinate.
++    expected_times : array-like of integer UTC seconds, optional
++        Complete exchange calendar. Each asset must match it exactly.
++        When omitted, the original uniformly spaced contract applies.
+ 
+     Raises
+     ------
+@@ -140,6 +144,18 @@
+ 
+     frames = {asset: _read_one(Path(p), asset) for asset, p in paths.items()}
+ 
++    if expected_times is not None:
++        expected_times = np.asarray(expected_times)
++        if (expected_times.ndim != 1 or expected_times.size < 2
++                or not np.issubdtype(expected_times.dtype, np.integer)
++                or (np.diff(expected_times) <= 0).any()):
++            raise PanelSchemaError('expected_times must be increasing integer UTC seconds')
++        for asset, frame in frames.items():
++            actual = frame['time'].to_numpy()
++            if not np.array_equal(actual, expected_times):
++                different = np.setxor1d(actual, expected_times)
++                raise PanelGapError(f'{asset!r} does not match the exchange calendar', int(different[0]))
++
+     # Inner-join on time.
+     common = None
+     for asset, df in frames.items():
+@@ -151,18 +167,18 @@
+         )
+     times = np.array(sorted(common), dtype=np.int64)
+ 
+-    # Detect gaps in the joined grid.
+     interval = _infer_interval(times)
+-    diffs = np.diff(times)
+-    bad_idx = np.where(diffs != interval)[0]
+-    if len(bad_idx) > 0:
+-        i = int(bad_idx[0])
+-        raise PanelGapError(
+-            f"panel grid has a gap at index {i}: ts {int(times[i])} -> "
+-            f"{int(times[i + 1])} = {int(diffs[i])}s "
+-            f"(expected {interval}s, inferred from modal delta)",
+-            ts=int(times[i + 1]),
+-        )
++    if expected_times is None:
++        diffs = np.diff(times)
++        bad_idx = np.where(diffs != interval)[0]
++        if len(bad_idx) > 0:
++            i = int(bad_idx[0])
++            raise PanelGapError(
++                f"panel grid has a gap at index {i}: ts {int(times[i])} -> "
++                f"{int(times[i + 1])} = {int(diffs[i])}s "
++                f"(expected {interval}s, inferred from modal delta)",
++                ts=int(times[i + 1]),
++            )
+ 
+     # Decide which OHLC[+V] fields exist in EVERY input. Volume only
+     # makes it in if every asset has it; otherwise drop it (no
+@@ -192,6 +208,7 @@
+     ds = xr.Dataset(
+         data_vars=data_vars,
+         coords={"time": times, "asset": asset_list},
+-        attrs={"interval_seconds": interval, "n_assets": n_a, "n_bars": n_t},
++        attrs={"interval_seconds": interval, "n_assets": n_a, "n_bars": n_t,
++               "explicit_exchange_calendar": expected_times is not None},
+     )
+     return PanelData(ds=ds)

@@ -1,4 +1,6 @@
 @echo off
 set PYTHONUTF8=1
-"%~dp0.venv\Scripts\python.exe" "%~dp0local\web\server.py"
+set PYTHONPATH=
+set PYTHONNOUSERSITE=1
+"%~dp0.venv-repaired\Scripts\python.exe" "%~dp0local\research_cli.py" serve
 pause

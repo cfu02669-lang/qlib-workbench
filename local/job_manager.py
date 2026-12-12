@@ -12,22 +12,39 @@ import psutil
 from storage import atomic_json, note_issue, read_object
 
 ACTIVE = ('running', 'starting')
+MAX_QUERY_SLOTS = 2
+
+
+class JobBusy(ValueError):
+    """The host is temporarily unable to admit another job."""
 
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
-def update_job(directory, **changes):
+def update_job(directory, *, _if_spawn_pending=False, **changes):
     directory = Path(directory)
     with FileLock(str(directory / '.state.lock'), timeout=10):
         meta = read_object(directory / 'job.json')
+        old_status = meta.get('status')
+        if _if_spawn_pending and not meta.get('spawn_pending'):
+            return meta
         # A late worker completion must never undo an acknowledged cancellation.
         if meta.get('status') == 'cancelled' and changes.get('status') in ('running', 'success', 'failed'):
             changes.pop('status', None)
         meta.update(changes)
         atomic_json(directory / 'job.json', meta)
-        return meta
+    if meta.get('tracker_enabled') and meta.get('status') != old_status and meta['status'] in (
+            'success','failed','cancelled','interrupted'):
+        from experiment_tracker import ExperimentTracker
+        from sqlite3 import Error
+        try:
+            ExperimentTracker().terminal(directory.name,meta['kind'],meta['status'],
+                                         exit_code=meta.get('exit_code'),error=meta.get('error'))
+        except (OSError, Error) as error:
+            note_issue(directory/'job.json',error)
+    return meta
 
 
 def _matches(process, directory, created=None):
@@ -55,7 +72,8 @@ def recover_jobs(jobs):
     """Adopt old workers by exact script/job-directory match, never by PID alone."""
     jobs = Path(jobs)
     candidates = {}
-    for path in jobs.glob('*/job.json'):
+    paths = [path for path in jobs.glob('*/job.json') if not path.parent.name.startswith('.prepare-')]
+    for path in paths:
         try:
             meta = read_object(path)
             if meta.get('status') in ACTIVE and not worker_process(meta, path.parent):
@@ -69,7 +87,7 @@ def recover_jobs(jobs):
                     update_job(directory, pid=process.pid, process_created=process.create_time(),
                                status='running', recovered_at=now())
                     candidates.pop(directory)
-    return [job_state(path.parent) for path in jobs.glob('*/job.json')]
+    return [job_state(path.parent) for path in paths]
 
 
 def job_state(directory):
@@ -92,8 +110,14 @@ def job_state(directory):
             status = 'interrupted'
             if (directory / 'result.json').is_file():
                 try:
-                    read_object(directory / 'result.json')
-                    status = 'success'
+                    outcome = read_object(directory / 'result.json')
+                    if outcome.get('execution_status') == 'failed' or outcome.get('phase') == 'attention':
+                        status = 'failed'
+                    elif meta.get('kind') == 'binance_online':
+                        if outcome.get('phase') == 'stopped':
+                            status = 'cancelled' if (directory / 'stop.json').exists() else 'success'
+                    elif outcome:
+                        status = 'success'
                 except (OSError, ValueError, TypeError):
                     pass
             meta = update_job(directory, status=status, finished_at=now(), spawn_pending=False)
@@ -105,23 +129,49 @@ def job_state(directory):
 
 
 @contextmanager
-def submission_lock(jobs):
+def submission_lock(jobs, *, query=False):
     lock = FileLock(str(Path(jobs) / '.submission.lock'), timeout=0)
     try:
         lock.acquire()
     except Timeout:
-        raise ValueError('正在提交任务，请稍后重试') from None
+        raise JobBusy('正在提交任务，请稍后重试') from None
     try:
         execution = FileLock(str(Path(jobs) / '.execution.lock'), timeout=0)
         try:
             execution.acquire()
         except Timeout:
-            raise ValueError('已有任务运行，请完成或停止后再启动') from None
+            raise JobBusy('已有任务运行，请完成或停止后再启动') from None
         execution.release()
         states = recover_jobs(jobs)
-        if any(meta.get('status') in ACTIVE for meta in states):
-            raise ValueError('已有任务运行，请完成或停止后再启动')
-        yield
+        active = [meta for meta in states if meta.get('status') in ACTIVE]
+        if query:
+            if any(meta.get('read_slot') not in range(MAX_QUERY_SLOTS) for meta in active):
+                raise JobBusy('已有独占任务运行，行情查询等待')
+            used = {meta['read_slot'] for meta in active}
+            for slot in range(MAX_QUERY_SLOTS):
+                if slot in used:
+                    continue
+                reservation = FileLock(str(Path(jobs) / f'.query-{slot}.lock'), timeout=0)
+                try:
+                    reservation.acquire()
+                except Timeout:
+                    continue
+                reservation.release()
+                yield slot
+                break
+            else:
+                raise JobBusy('行情查询槽已满')
+        else:
+            if active:
+                raise JobBusy('已有任务运行，请完成或停止后再启动')
+            for slot in range(MAX_QUERY_SLOTS):
+                reservation = FileLock(str(Path(jobs) / f'.query-{slot}.lock'), timeout=0)
+                try:
+                    reservation.acquire()
+                except Timeout:
+                    raise JobBusy('行情查询仍在结束，请稍后重试') from None
+                reservation.release()
+            yield None
     finally:
         lock.release()
 
@@ -129,7 +179,11 @@ def submission_lock(jobs):
 @contextmanager
 def managed_worker(directory):
     directory = Path(directory)
-    execution = FileLock(str(directory.parent / '.execution.lock'), timeout=0)
+    meta = read_object(directory / 'job.json')
+    slot = meta.get('read_slot')
+    shared = meta.get('kind') == 'query' or (meta.get('kind')=='strategy_validation' and meta.get('resource_class')=='research')
+    lock = f'.query-{slot}.lock' if shared and type(slot) is int and slot in range(MAX_QUERY_SLOTS) else '.execution.lock'
+    execution = FileLock(str(directory.parent / lock), timeout=0)
     try:
         execution.acquire()
     except Timeout:
@@ -168,6 +222,11 @@ def cancel_job(directory):
     process = worker_process(meta, directory)
     if process is None:
         raise ValueError('任务已结束或进程身份无法确认')
+    if meta.get('kind')=='binance_online':
+        atomic_json(directory/'stop.json',{'requested_at':now()})
+        atomic_json(directory/'progress.json',{'stage':'stopping','title':'在线任务正在安全停止',
+                    'detail':'核对在途订单、撤销本任务挂单，并按启动时选择处理仓位','updated_at':now()})
+        return update_job(directory,stop_requested=True)
     update_job(directory, status='cancelled', finished_at=now(), spawn_pending=False)
     # Stop only the verified worker and its descendants, including after server restart.
     children = process.children(recursive=True)

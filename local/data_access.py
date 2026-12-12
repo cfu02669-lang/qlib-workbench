@@ -7,7 +7,7 @@ def active_provider():
     import yaml
     return yaml.safe_load((ROOT/'workflow.yaml').read_text(encoding='utf-8'))['qlib_init']['provider_uri']
 
-def init_kwargs(provider,**extra):
+def init_kwargs(provider, *, deep_verify=True, **extra):
     p=Path(provider);p=(ROOT/p).resolve() if not p.is_absolute() else p.resolve()
     if not p.is_dir():raise ValueError('数据目录不存在，请选择当前独立日线库 data/cn_day_history')
     options={'provider_uri':str(p),'region':'cn','kernels':1,'expression_cache':None,'dataset_cache':None,**extra}
@@ -18,7 +18,7 @@ def init_kwargs(provider,**extra):
         if m.get('status')!='ready':raise ValueError('历史分钟索引尚未完成')
         if m.get('bigquant_reference'):
             from data_safety import validate_safety_registry
-            validate_safety_registry(p,deep=True)
+            validate_safety_registry(p,deep=deep_verify)
         options['feature_provider']=m['feature_provider']
     return options
 

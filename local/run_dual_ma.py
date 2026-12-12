@@ -3,10 +3,11 @@ import argparse,json,os,datetime,hashlib,importlib.util
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 os.chdir(ROOT)
+os.environ['MLFLOW_ALLOW_FILE_STORE']='true'
 os.environ['MLFLOW_DISABLE_AGENT_HINT']='1'
 
 
-def execute(settings, strategy_file=None, output=None):
+def execute(settings, strategy_file=None, output=None, *, fee_multiple=1):
     import qlib,pandas as pd
     from qlib.data import D
     from qlib.backtest import backtest
@@ -52,6 +53,9 @@ def execute(settings, strategy_file=None, output=None):
                 max_weight=v['risk'],research_start=v['start'],research_end=v['end'],
                 warmup_sessions=int(v.get('rsi_warmup_sessions',int(v.get('rsi_window',14))+1)),
                 history_start=v.get('rsi_history_start') or None)
+    if fee_multiple not in (1,2,3):raise ValueError('无效费用压力倍数')
+    if fee_multiple != 1:
+        for key in ('open_cost','close_cost','min_cost'):v[key]*=fee_multiple
     strategy_kind=getattr(cls,'STRATEGY_KIND','custom' if code_driven else v.get('strategy_kind','ma'))
     v['strategy_kind']=strategy_kind
     if strategy_kind=='rsi' and (freq!='day' or v['deal_price']!='open'):raise ValueError('RSI原策略仅支持next_open')

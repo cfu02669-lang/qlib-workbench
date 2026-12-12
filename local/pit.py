@@ -64,6 +64,22 @@ def membership_as_of(provider, as_of):
     return sorted(members)
 
 
+def latest_observable(records, *, keys, as_of):
+    """Resolve versioned rows by effective session and real availability timestamp."""
+    from research_protocol import aware_timestamp
+    cutoff = aware_timestamp(as_of)
+    frame = records.copy()
+    if not keys or len(keys) != len(set(keys)) or set(keys) & {'effective_at', 'available_at'}:
+        raise ValueError('Explicit observation keys required')
+    for key in ('effective_at','available_at'):
+        frame[key] = frame[key].map(aware_timestamp)
+    visible = frame.loc[(frame.available_at <= cutoff) & (frame.effective_at <= cutoff)]
+    order = [*keys, 'effective_at', 'available_at']
+    if visible.duplicated(order).any() or visible[list(keys)].isna().any().any():
+        raise ValueError('Ambiguous source vintage or observation key')
+    return visible.sort_values(order).drop_duplicates(list(keys), keep='last')
+
+
 def fixed_strategy_timing(signals, trades, calendar):
     """Check the logged daily signal against the previous trading session."""
     calendar = pd.DatetimeIndex(calendar).normalize()
